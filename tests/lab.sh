@@ -76,10 +76,11 @@ deep A 192.0.2.66
 Z
 : > "$T/pids"
 n=2; for d in root com net ex prov; do
-  "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"
+  "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" -rrl 0 > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"
   [ $d = net ] && n=5 || n=$((n+1))
 done
 python3 "$HERE/badservers.py" > "$T/bad.log" 2>&1 & echo $! >> "$T/pids"
-"$PEYK" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 -allow 127.0.0.1/32 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
+printf '# Peyk settings for the lab\nallow 127.0.0.1/32\n' > "$T/peyk.conf"
+"$PEYK" -config "$T/peyk.conf" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
 cat "$T/peyk.pid" >> "$T/pids"
 sleep 1

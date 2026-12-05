@@ -69,4 +69,27 @@ for n in ('www.example.com','deep.sub.example.com'):
     w=dns.message.make_query(n,'A').to_wire(); s.sendall(struct.pack('!H',len(w))+w)
     l=struct.unpack('!H',s.recv(2))[0]; r=dns.message.from_wire(s.recv(l))
 ok('two queries on one TCP connection', a(r)==['192.0.2.66']); s.close()
+
+# reload (SIGHUP) and flush (SIGUSR2)
+import signal
+T=sys.argv[1] if len(sys.argv)>1 else None  # the lab directory, for the signal tests
+if T:
+    pid=int(open(T+'/peyk.pid').read()); logf=T+'/peyk.log'
+    def log(): return open(logf).read()
+    os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
+    before=int(log().rsplit('cached sets ',1)[1].split()[0])
+    with open(T+'/peyk.conf','a') as f: f.write('allow 127.0.0.50/32\n')
+    os.kill(pid, signal.SIGHUP); time.sleep(0.3)
+    try: r=q('www.example.com','A',src='127.0.0.50',timeout=2); ok('SIGHUP: newly allowed client answered', a(r)==['192.0.2.10'])
+    except dns.exception.Timeout: ok('SIGHUP: newly allowed client answered', False)
+    os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
+    after=int(log().rsplit('cached sets ',1)[1].split()[0])
+    ok('reload kept the cache (%d sets before, %d after)' % (before, after), before > 0 and after >= before)
+    open(T+'/peyk.conf','a').write('cache nonsense\n'); os.kill(pid, signal.SIGHUP); time.sleep(0.3)
+    try: r=q('www.example.com','A',src='127.0.0.50',timeout=2); ok('bad config on reload: refused, old settings stay', 'reload failed' in log() and a(r)==['192.0.2.10'])
+    except dns.exception.Timeout: ok('bad config on reload: refused, old settings stay', False)
+    os.kill(pid, signal.SIGUSR2); time.sleep(0.3)
+    os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
+    ok('SIGUSR2 flushes the cache', 'cache flushed' in log() and log().rsplit('cached sets ',1)[1].split()[0] == '0')
+    r=q('www.example.com','A'); ok('resolves again from the roots after a flush', a(r)==['192.0.2.10'])
 print('FAILS',fails)

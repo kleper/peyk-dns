@@ -1086,7 +1086,10 @@ func (a acl) allows(ip netip.Addr) bool {
 
 var slots = make(chan struct{}, maxInflight)
 
-func (r *resolver) serveUDP(c *net.UDPConn, allow acl) {
+// clients is the allow list in force; SIGHUP can replace it.
+var clients atomic.Pointer[acl]
+
+func (r *resolver) serveUDP(c *net.UDPConn) {
 	for {
 		bp := bufPool.Get().(*[]byte)
 		n, from, err := c.ReadFromUDPAddrPort(*bp)
@@ -1099,7 +1102,7 @@ func (r *resolver) serveUDP(c *net.UDPConn, allow acl) {
 		}
 		// Clients outside the allow list get silence, not REFUSED, so the
 		// resolver cannot be used to bounce packets at a forged source.
-		if from.Port() == 0 || !allow.allows(from.Addr()) {
+		if from.Port() == 0 || !clients.Load().allows(from.Addr()) {
 			bufPool.Put(bp)
 			continue
 		}
@@ -1120,7 +1123,7 @@ func (r *resolver) serveUDP(c *net.UDPConn, allow acl) {
 
 var tcpSlots = make(chan struct{}, 512)
 
-func (r *resolver) serveTCP(l net.Listener, allow acl) {
+func (r *resolver) serveTCP(l net.Listener) {
 	for {
 		c, err := l.Accept()
 		if err != nil {
@@ -1131,7 +1134,7 @@ func (r *resolver) serveTCP(l net.Listener, allow acl) {
 			continue
 		}
 		ap, _ := netip.ParseAddrPort(c.RemoteAddr().String())
-		if !allow.allows(ap.Addr()) {
+		if !clients.Load().allows(ap.Addr()) {
 			c.Close()
 			continue
 		}
@@ -1226,25 +1229,152 @@ type listFlag []string
 func (l *listFlag) String() string     { return strings.Join(*l, ",") }
 func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
 
+// settings are the flags, from the command line and the -config file.
+type settings struct {
+	listen, allowed, roots listFlag
+	size                   int
+	only4                  bool
+	port                   uint
+	config                 string
+	showVersion            bool
+}
+
+// parseSettings reads the -config file (if any), then the command line.
+// Lists such as -allow add up; for single values the command line wins.
+func parseSettings(args []string) (*settings, error) {
+	st, err := parseArgs(args)
+	if err != nil || st.config == "" {
+		return st, err
+	}
+	data, err := os.ReadFile(st.config)
+	if err != nil {
+		return nil, err
+	}
+	var fileArgs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 {
+			line = line[:i]
+		}
+		f := strings.Fields(line)
+		if len(f) == 0 {
+			continue
+		}
+		if !strings.HasPrefix(f[0], "-") {
+			f[0] = "-" + f[0]
+		}
+		if f[0] == "-config" || f[0] == "--config" {
+			return nil, fmt.Errorf("%s: -config cannot be nested", st.config)
+		}
+		fileArgs = append(fileArgs, f...)
+	}
+	st, err = parseArgs(append(fileArgs, args...))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", st.config, err)
+	}
+	return st, nil
+}
+
+func parseArgs(args []string) (*settings, error) {
+	st := &settings{}
+	fs := flag.NewFlagSet("peyk", flag.ContinueOnError)
+	fs.Var(&st.listen, "listen", "address to listen on, UDP and TCP; repeatable (default 127.0.0.1:53 and [::1]:53)")
+	fs.Var(&st.allowed, "allow", "client network allowed to query, as a CIDR; repeatable (default: loopback and private ranges)")
+	fs.Var(&st.roots, "root", "root server address to use instead of the built-in list; repeatable (for labs and testing)")
+	fs.IntVar(&st.size, "cache", 200000, "maximum number of cached record sets")
+	fs.BoolVar(&st.only4, "4", false, "query upstream servers over IPv4 only")
+	fs.UintVar(&st.port, "port", 53, "upstream server port (for labs and testing)")
+	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
+	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
+	if err := fs.Parse(args); err != nil {
+		return st, err
+	}
+	if fs.NArg() > 0 {
+		return st, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	if st.size < 100 {
+		return st, errors.New("-cache must be at least 100")
+	}
+	return st, nil
+}
+
+func (st *settings) acl() (acl, error) {
+	allowed := st.allowed
+	if len(allowed) == 0 {
+		allowed = defaultAllow
+	}
+	var allow acl
+	for _, s := range allowed {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			if a, e := netip.ParseAddr(s); e == nil {
+				p, err = netip.PrefixFrom(a, a.BitLen()), nil
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("bad -allow network %q", s)
+		}
+		allow = append(allow, p.Masked())
+	}
+	return allow, nil
+}
+
+func (c *cache) setMax(n int) {
+	c.mu.Lock()
+	c.max = n
+	c.mu.Unlock()
+}
+
+func (c *cache) flush() int {
+	c.mu.Lock()
+	n := len(c.m)
+	c.m = make(map[ckey]*entry)
+	c.mu.Unlock()
+	return n
+}
+
+// reload rereads the settings and applies what can change without a
+// restart: the allow list and the cache size. The cache itself is kept.
+func (r *resolver) reload(old *settings) *settings {
+	st, err := parseSettings(os.Args[1:])
+	if err != nil {
+		log.Printf("reload failed, keeping the running settings: %v", err)
+		return old
+	}
+	allow, err := st.acl()
+	if err != nil {
+		log.Printf("reload failed, keeping the running settings: %v", err)
+		return old
+	}
+	clients.Store(&allow)
+	r.cache.setMax(st.size)
+	r.deleg.setMax(st.size / 4)
+	r.glue.setMax(st.size / 4)
+	if fmt.Sprint(st.listen, st.roots, st.only4, st.port) != fmt.Sprint(old.listen, old.roots, old.only4, old.port) {
+		log.Printf("reload: -listen, -root, -4 and -port only change on restart")
+	}
+	log.Printf("reloaded: %d client networks allowed, cache size %d; cache kept", len(allow), st.size)
+	return st
+}
+
 func main() {
-	var listen, allowed, roots listFlag
-	flag.Var(&listen, "listen", "address to listen on, UDP and TCP; repeatable (default 127.0.0.1:53 and [::1]:53)")
-	flag.Var(&allowed, "allow", "client network allowed to query, as a CIDR; repeatable (default: loopback and private ranges)")
-	flag.Var(&roots, "root", "root server address to use instead of the built-in list; repeatable (for labs and testing)")
-	size := flag.Int("cache", 200000, "maximum number of cached record sets")
-	only4 := flag.Bool("4", false, "query upstream servers over IPv4 only")
-	port := flag.Uint("port", 53, "upstream server port (for labs and testing)")
-	showVersion := flag.Bool("version", false, "print the version and exit")
-	flag.Parse()
-	if *showVersion {
+	st, err := parseSettings(os.Args[1:])
+	if err == flag.ErrHelp {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	if st.showVersion {
 		fmt.Println("peyk", version)
 		return
 	}
 	log.SetFlags(0)
+	listen, roots := st.listen, st.roots
 
-	r := &resolver{cache: newCache(*size), deleg: newCache(*size / 4), glue: newCache(*size / 4),
-		stat: map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(*port), lab: len(roots) > 0}
-	if !*only4 {
+	r := &resolver{cache: newCache(st.size), deleg: newCache(st.size / 4), glue: newCache(st.size / 4),
+		stat: map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
+	if !st.only4 {
 		// Connecting a UDP socket sends nothing; it only checks for a route.
 		if c, err := net.Dial("udp6", "[2001:500:2f::f]:53"); err == nil {
 			c.Close()
@@ -1268,22 +1398,11 @@ func main() {
 		log.Fatal("no usable root servers")
 	}
 
-	if len(allowed) == 0 {
-		allowed = defaultAllow
+	allow, err := st.acl()
+	if err != nil {
+		log.Fatal(err)
 	}
-	var allow acl
-	for _, s := range allowed {
-		p, err := netip.ParsePrefix(s)
-		if err != nil {
-			if a, e := netip.ParseAddr(s); e == nil {
-				p, err = netip.PrefixFrom(a, a.BitLen()), nil
-			}
-		}
-		if err != nil {
-			log.Fatalf("bad -allow network %q", s)
-		}
-		allow = append(allow, p.Masked())
-	}
+	clients.Store(&allow)
 
 	defaults := len(listen) == 0
 	if defaults {
@@ -1311,8 +1430,8 @@ func main() {
 				}
 				log.Fatalf("listen %s: %v", a, err)
 			}
-			go r.serveUDP(pc.(*net.UDPConn), allow)
-			go r.serveTCP(l, allow)
+			go r.serveUDP(pc.(*net.UDPConn))
+			go r.serveTCP(l)
 			log.Printf("listening on %s (udp+tcp)", a)
 			bound++
 		}
@@ -1323,16 +1442,23 @@ func main() {
 	log.Printf("resolving from %d root addresses, IPv6 upstream: %v, %d client networks allowed", len(r.roots), r.use6, len(allow))
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGINT, syscall.SIGTERM)
+	signal.Notify(sig, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM)
 	for s := range sig {
-		if s != syscall.SIGUSR1 {
+		switch s {
+		case syscall.SIGHUP:
+			st = r.reload(st)
+		case syscall.SIGUSR2:
+			n := r.cache.flush() + r.deleg.flush() + r.glue.flush()
+			log.Printf("cache flushed (%d record sets dropped)", n)
+		case syscall.SIGUSR1:
+			r.cache.mu.RLock()
+			n := len(r.cache.m)
+			r.cache.mu.RUnlock()
+			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, cached sets %d",
+				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), n)
+		default:
 			log.Printf("%v, exiting", s)
 			return
 		}
-		r.cache.mu.RLock()
-		n := len(r.cache.m)
-		r.cache.mu.RUnlock()
-		log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, cached sets %d",
-			r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), n)
 	}
 }
