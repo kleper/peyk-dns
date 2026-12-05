@@ -20,6 +20,8 @@ server that issues the answers.
 - **Serve-stale** (RFC 8767): when an authority is down or slow, clients
   get the last good answer (TTL 30) after at most 1.8 seconds instead of
   SERVFAIL, for up to a day after it expired (`-stale`)
+- **Forward zones:** send `corp.example` or `10.in-addr.arpa` to your own
+  servers (`-forward corp.example=10.0.0.53`) for split DNS
 - **Prefetch:** a popular answer asked for in the last 10% of its TTL is
   refreshed in the background, so nobody waits when it expires
 - Picks the fastest name server it knows and backs off from dead or lame ones
@@ -55,7 +57,7 @@ server that issues the answers.
   AD flag is never set. An attacker who can see or intercept traffic between
   the resolver and the authoritative servers can still forge answers.
 - DNS over TLS, HTTPS or QUIC
-- Forwarding, local zones, blocklists, split DNS
+- Local zones (answers written into Peyk itself) and blocklists
 - QNAME minimisation
 - Per-client rate limiting
 
@@ -105,12 +107,28 @@ To serve a network, edit `/etc/peyk/peyk.conf`:
 then `systemctl restart peyk` (a new listen address needs a restart; a new
 allow list only needs `systemctl reload peyk`).
 
+## Forward zones
+
+Names under a forward zone are resolved at your servers, not on the
+internet:
+
+    forward corp.example=10.0.0.53,10.0.0.54
+    forward 10.in-addr.arpa=10.0.0.53
+
+(in `/etc/peyk/peyk.conf`, or `-forward` on the command line). The servers
+can be authoritative for the zone, like Ferman DNS, or recursive: queries to
+them carry the RD bit. They are trusted only for names inside their zone,
+with the same rules as any other server, and their private addresses are
+allowed. A forwarded private reverse zone is sent there instead of being
+answered locally with NXDOMAIN. An address may carry a port
+(`10.0.0.53:5353`). Forward zones change on restart.
+
 ## Verify a download
 
 Every file in a release comes with SLSA build provenance, signed by the
 GitHub Actions run that built it:
 
-    gh attestation verify peyk_0.3.0_amd64.deb --owner mhmtkcn
+    gh attestation verify peyk_0.4.0_amd64.deb --owner mhmtkcn
 
 ## Flags
 
@@ -121,6 +139,7 @@ GitHub Actions run that built it:
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
+    -forward ZONE=ADDR[,ADDR]   resolve ZONE at these servers (repeatable)
     -stale DUR     serve expired answers for up to this long when lookups fail (default 24h, 0 = off)
     -prefetch=false   don't refresh popular answers before they expire
     -config FILE   file of flags, one per line; reread on SIGHUP

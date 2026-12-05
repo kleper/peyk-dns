@@ -76,13 +76,29 @@ deep A 192.0.2.66
 short 2 A 192.0.2.97
 pf 20 A 192.0.2.98
 Z
+# A private server the public tree knows nothing about, reached only
+# through forward zones.
+mkdir -p "$T/corp"
+cat > "$T/corp/corp.internal.zone" <<Z
+@ SOA ns hostmaster $SOA
+@ NS ns
+ns A 127.0.0.10
+www A 10.1.2.3
+web CNAME www.example.com.
+Z
+cat > "$T/corp/10.in-addr.arpa.zone" <<Z
+@ SOA ns.corp.internal. hostmaster.corp.internal. $SOA
+@ NS ns.corp.internal.
+5.0.0 PTR host.corp.internal.
+Z
 : > "$T/pids"
 n=2; for d in root com net ex prov; do
   "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" -rrl 0 > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"
   [ $d = net ] && n=5 || n=$((n+1))
 done
+"$FERMAN" -listen 127.0.0.10:5301 -zones "$T/corp" -rrl 0 > "$T/corp.log" 2>&1 & echo $! >> "$T/pids"
 python3 "$HERE/badservers.py" > "$T/bad.log" 2>&1 & echo $! >> "$T/pids"
-printf '# Peyk settings for the lab\nallow 127.0.0.1/32\n' > "$T/peyk.conf"
+printf '# Peyk settings for the lab\nallow 127.0.0.1/32\nforward corp.internal=127.0.0.10:5301\nforward 10.in-addr.arpa=127.0.0.10:5301\n' > "$T/peyk.conf"
 "$PEYK" -config "$T/peyk.conf" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
 cat "$T/peyk.pid" >> "$T/pids"
 sleep 1

@@ -1,4 +1,4 @@
-.TH PEYK 8 "2026-12-05" "Peyk DNS 0.3.0" "System Administration"
+.TH PEYK 8 "2026-12-05" "Peyk DNS 0.4.0" "System Administration"
 .SH NAME
 peyk \- small recursive-only DNS resolver
 .SH SYNOPSIS
@@ -32,6 +32,14 @@ Client network allowed to query. May be given more than once. Giving it
 replaces the default list (loopback, 10.0.0.0/8, 172.16.0.0/12,
 192.168.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10). Never allow
 0.0.0.0/0 on a public address.
+.TP
+.BI \-forward " zone=addr[,addr...]"
+Resolve names at or below
+.I zone
+at these servers instead of the public DNS. May be given more than once;
+the longest matching zone wins. Addresses may carry a port. Queries carry
+the RD bit, so the servers may be authoritative or recursive. They are
+trusted only for names inside the zone. Changes need a restart.
 .TP
 .BI \-stale " duration"
 Serve-stale (RFC 8767): keep expired answers this long, and give one (with

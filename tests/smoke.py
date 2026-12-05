@@ -70,6 +70,13 @@ for n in ('www.example.com','deep.sub.example.com'):
     l=struct.unpack('!H',s.recv(2))[0]; r=dns.message.from_wire(s.recv(l))
 ok('two queries on one TCP connection', a(r)==['192.0.2.66']); s.close()
 
+# forward zones
+r=q('www.corp.internal','A'); ok('forward zone: private name resolved at the private server', a(r)==['10.1.2.3'] and r.rcode()==R.NOERROR)
+r=q('5.0.0.10.in-addr.arpa','PTR'); ok('forwarded private reverse zone answers', r.answer and r.answer[0][0].target.to_text()=='host.corp.internal.')
+r=q('1.1.168.192.in-addr.arpa','PTR'); ok('other private reverse zones still answered locally (NXDOMAIN)', r.rcode()==R.NXDOMAIN)
+r=q('web.corp.internal','A'); ok('CNAME from a forward zone into the public tree is followed', a(r)==['192.0.2.10'])
+r=q('nope.corp.internal','A'); ok('NXDOMAIN inside a forward zone', r.rcode()==R.NXDOMAIN)
+
 # reload (SIGHUP) and flush (SIGUSR2)
 import signal
 T=sys.argv[1] if len(sys.argv)>1 else None  # the lab directory, for the signal tests

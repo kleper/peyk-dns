@@ -122,6 +122,23 @@ func mustName(s string) name {
 	return name(append(out, 0))
 }
 
+// parseName checks a name given by the operator and converts it.
+func parseName(s string) (name, error) {
+	s = strings.Trim(strings.ToLower(s), ".")
+	if s == "" {
+		return root, nil
+	}
+	for _, l := range strings.Split(s, ".") {
+		if l == "" || len(l) > 63 {
+			return "", fmt.Errorf("bad name %q", s)
+		}
+	}
+	if len(s) > 253 {
+		return "", fmt.Errorf("name %q is too long", s)
+	}
+	return mustName(s), nil
+}
+
 type rr struct {
 	name   name
 	typ    uint16
@@ -441,7 +458,9 @@ type resolver struct {
 	roots []netip.Addr
 	port  uint16
 	use6  bool
-	lab   bool // custom roots: allow loopback name servers (testing)
+	lab   bool                  // custom roots: allow loopback name servers (testing)
+	fwd   []fwdZone             // forward zones, longest name first
+	fwdTo map[netip.Addr]uint16 // forward targets and their ports
 
 	statMu sync.Mutex
 	stat   map[netip.Addr]*srvStat
@@ -536,6 +555,9 @@ func (r *resolver) usable(a netip.Addr) bool {
 	if a.Is6() && !r.use6 {
 		return false
 	}
+	if _, fwd := r.fwdTo[a]; fwd {
+		return true // configured by the operator, so private addresses are fine
+	}
 	return r.lab || (!a.IsLoopback() && !a.IsLinkLocalUnicast())
 }
 
@@ -610,8 +632,15 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 	}
 	rc.budget--
 	r.nUpstream.Add(1)
+	port, fwd := r.fwdTo[a]
+	if !fwd {
+		port = r.port
+	}
 	q, id, qraw := buildQuery(qname, qtype, edns)
-	ap := netip.AddrPortFrom(a, r.port)
+	if fwd {
+		q[2] |= 0x01 // RD: lets a recursive server behind a forward zone recurse
+	}
+	ap := netip.AddrPortFrom(a, port)
 	start := time.Now()
 
 	// A fresh socket per query gives a random source port, and connecting it
@@ -673,6 +702,50 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 }
 
 // closestCut returns the deepest zone at or above n whose servers we know.
+// fwdZone sends every name at or under zone to the operator's own servers
+// instead of the public DNS. The servers are trusted only for that zone.
+type fwdZone struct {
+	zone  name
+	addrs []netip.Addr
+}
+
+func (r *resolver) forwardFor(n name) *fwdZone {
+	for i := range r.fwd {
+		if isSub(n, r.fwd[i].zone) {
+			return &r.fwd[i]
+		}
+	}
+	return nil
+}
+
+// parseForward reads ZONE=ADDR[,ADDR...]; an address may carry a port.
+func parseForward(spec string, defPort uint16) (fwdZone, map[netip.Addr]uint16, error) {
+	z, list, ok := strings.Cut(spec, "=")
+	if !ok || z == "" || list == "" {
+		return fwdZone{}, nil, fmt.Errorf("bad -forward %q: use ZONE=ADDR[,ADDR...]", spec)
+	}
+	zn, err := parseName(strings.TrimSuffix(strings.ToLower(z), "."))
+	if err != nil || zn == root {
+		return fwdZone{}, nil, fmt.Errorf("bad -forward zone %q", z)
+	}
+	f := fwdZone{zone: zn}
+	ports := map[netip.Addr]uint16{}
+	for _, a := range strings.Split(list, ",") {
+		ap, err := netip.ParseAddrPort(a)
+		if err != nil {
+			ip, e := netip.ParseAddr(strings.Trim(a, "[]"))
+			if e != nil {
+				return fwdZone{}, nil, fmt.Errorf("bad -forward address %q", a)
+			}
+			ap = netip.AddrPortFrom(ip, defPort)
+		}
+		ip := ap.Addr().Unmap()
+		f.addrs = append(f.addrs, ip)
+		ports[ip] = ap.Port()
+	}
+	return f, ports, nil
+}
+
 func (r *resolver) closestCut(n name) name {
 	for ; n != root && n != ""; n = n.parent() {
 		if _, ok := r.deleg.get(n, typeNS); ok {
@@ -693,6 +766,11 @@ func addrOf(x rr) (netip.Addr, bool) {
 func (r *resolver) serverAddrs(rc *reqCtx, zone name, depth int) []netip.Addr {
 	if zone == root {
 		return r.order(r.roots)
+	}
+	for _, f := range r.fwd {
+		if f.zone == zone {
+			return r.order(f.addrs)
+		}
 	}
 	e, ok := r.deleg.get(zone, typeNS)
 	if !ok {
@@ -874,6 +952,10 @@ func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs
 		start = qname.parent() // DS records live in the parent zone
 	}
 	zone := r.closestCut(start)
+	// A forward zone takes over from the public tree at its own cut.
+	if f := r.forwardFor(start); f != nil && len(f.zone) > len(zone) {
+		zone = f.zone
+	}
 steps:
 	for step := 0; step < maxReferrals; step++ {
 		addrs := r.serverAddrs(rc, zone, depth)
@@ -1082,6 +1164,9 @@ var localNX = func() (out []name) {
 
 var localhost = mustName("localhost")
 
+// fwdAll lets localAnswer see the forward zones.
+var fwdAll atomic.Pointer[*resolver]
+
 func localAnswer(qname name, qtype uint16) (result, bool) {
 	if isSub(qname, localhost) {
 		var res result
@@ -1092,6 +1177,9 @@ func localAnswer(qname name, qtype uint16) (result, bool) {
 			res.rrs = []rr{{name: qname, typ: typeAAAA, ttl: 3600, data: append(make([]byte, 15), 1)}}
 		}
 		return res, true
+	}
+	if fwdAll.Load() != nil && (*fwdAll.Load()).forwardFor(qname) != nil {
+		return result{}, false // the operator sends this zone somewhere on purpose
 	}
 	for _, z := range localNX {
 		if isSub(qname, z) {
@@ -1353,6 +1441,7 @@ func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
 // settings are the flags, from the command line and the -config file.
 type settings struct {
 	listen, allowed, roots listFlag
+	forward                listFlag
 	size                   int
 	only4, prefetch        bool
 	stale                  time.Duration
@@ -1407,6 +1496,7 @@ func parseArgs(args []string) (*settings, error) {
 	fs.DurationVar(&st.stale, "stale", 24*time.Hour, "serve expired answers for up to this long when the fresh lookup fails or is slow (RFC 8767); 0 turns it off")
 	fs.BoolVar(&st.prefetch, "prefetch", true, "refresh popular answers shortly before they expire")
 	fs.UintVar(&st.port, "port", 53, "upstream server port (for labs and testing)")
+	fs.Var(&st.forward, "forward", "ZONE=ADDR[,ADDR...]: resolve this zone at these servers instead of the public DNS; repeatable")
 	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
 	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -1474,8 +1564,8 @@ func (r *resolver) reload(old *settings) *settings {
 	r.deleg.setMax(st.size / 4)
 	r.glue.setMax(st.size / 4)
 	r.fail.setMax(st.size / 4)
-	if fmt.Sprint(st.listen, st.roots, st.only4, st.port) != fmt.Sprint(old.listen, old.roots, old.only4, old.port) {
-		log.Printf("reload: -listen, -root, -4 and -port only change on restart")
+	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward) {
+		log.Printf("reload: -listen, -root, -forward, -4 and -port only change on restart")
 	}
 	log.Printf("reloaded: %d client networks allowed, cache size %d; cache kept", len(allow), st.size)
 	return st
@@ -1504,6 +1594,25 @@ func main() {
 		prefetch: st.prefetch,
 		stat:     map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
 	r.cache.stale = int64(st.stale / time.Second)
+	r.fwdTo = map[netip.Addr]uint16{}
+	for _, spec := range st.forward {
+		f, ports, err := parseForward(spec, 53)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for a, p := range ports {
+			if op, dup := r.fwdTo[a]; dup && op != p {
+				log.Fatalf("-forward: %s is used with two different ports", a)
+			}
+			r.fwdTo[a] = p
+		}
+		r.fwd = append(r.fwd, f)
+	}
+	sort.Slice(r.fwd, func(i, j int) bool { return len(r.fwd[i].zone) > len(r.fwd[j].zone) })
+	for _, f := range r.fwd {
+		log.Printf("forwarding %s to %v", f.zone, f.addrs)
+	}
+	fwdAll.Store(&r)
 	if !st.only4 {
 		// Connecting a UDP socket sends nothing; it only checks for a route.
 		if c, err := net.Dial("udp6", "[2001:500:2f::f]:53"); err == nil {
