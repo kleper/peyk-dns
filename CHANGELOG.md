@@ -4,6 +4,18 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-05
+
+### Added
+- DNSSEC validation (RFC 4033-4035, 5155, 6840), off by default; `-dnssec validate` turns it on. The chain of trust runs from the built-in root keys KSK-2017 and KSK-2024 down to every record set in the answer, including each CNAME hop, wildcard proofs and the NSEC or NSEC3 records proving a name or type does not exist (#6)
+- Algorithms: RSA/SHA-256, RSA/SHA-512, ECDSA P-256 and P-384, Ed25519; DS digests SHA-256, SHA-384 and SHA-1 (only when nothing better is offered). Zones signed only with something else (Ed448, RSA/SHA-1, a future post-quantum algorithm) are treated as unsigned rather than broken, so adding an algorithm is one entry in a table
+- Validated answers get AD when the client sets DO or AD; with DO, signatures and denial records are included. Failures get SERVFAIL with an Extended DNS Error (RFC 8914): DNSSEC Bogus, Signature Expired, Signature Not Yet Valid, DNSKEY Missing, RRSIGs Missing, NSEC Missing. CD (checking disabled) is honoured
+- Negative trust anchors (`-nta zone`), applied on SIGHUP, for when someone else's signing breaks; forward zones are never validated
+- NSEC3 with more than 150 iterations is treated as insecure (RFC 9276); signature checks and NSEC3 hashes per query are capped against KeyTrap (CVE-2023-50387, CVE-2023-50868)
+- `-trust-anchor` file for other trust anchors (labs)
+- SIGUSR1 counts secure, insecure and bogus answers
+- `tests/dnssec-lab.sh` and `tests/dnssec.py`: a signed tree served by NSD with broken zones and a signature-stripping attacker, every result checked against BIND's `delv` too; Go tests against the RFC 6605 and RFC 8080 examples and RFC 5155 NSEC3 hashes
+
 ## [0.6.0] - 2026-12-05
 
 ### Added
@@ -68,6 +80,7 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.7.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.7.0
 [0.6.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.6.0
 [0.5.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.5.0
 [0.4.1]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.1

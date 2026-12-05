@@ -15,7 +15,7 @@ server that issues the answers.
 
 **Post-quantum ready for client connections.** DNS over TLS and DNS over HTTPS use TLS 1.3 with the hybrid X25519 + ML-KEM-768 key exchange by default; `-pq-only` refuses clients without it.
 
-Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritative servers, are unencrypted (as with every resolver; there is no deployed standard for encrypting them). DNSSEC validation is not supported yet ([#6](https://github.com/mhmtkcn/peyk-dns/issues/6)). Certificate signatures are classical (ECDSA/RSA) until public CAs issue post-quantum ones. Release signatures and build provenance are not post-quantum yet (they use ECDSA through Sigstore); ML-DSA signing is planned.
+Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritative servers, are unencrypted (as with every resolver; there is no deployed standard for encrypting them). DNSSEC validation is available (`-dnssec validate`) and checks RSA, ECDSA and Ed25519 signatures, the algorithms zones are signed with today. None of those is post-quantum, and no post-quantum DNSSEC algorithm has been standardised yet; the validator takes algorithms from a table, so one can be added when it is, and until then a zone signed only with an algorithm Peyk does not know is treated as unsigned, not broken. Certificate signatures are classical (ECDSA/RSA) until public CAs issue post-quantum ones. Release signatures and build provenance are not post-quantum yet (they use ECDSA through Sigstore); ML-DSA signing is planned.
 
 ## What it does
 
@@ -26,6 +26,12 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
 - **Serve-stale** (RFC 8767): when an authority is down or slow, clients
   get the last good answer (TTL 30) after at most 1.8 seconds instead of
   SERVFAIL, for up to a day after it expired (`-stale`)
+- **DNSSEC validation** (`-dnssec validate`): answers are checked from the
+  root trust anchor down, with AD set when they validate and SERVFAIL plus
+  an Extended DNS Error saying why when they don't. NSEC and NSEC3,
+  wildcards, DNAME, opt-out, RSA/SHA-256 and SHA-512, ECDSA P-256 and
+  P-384, Ed25519. Negative trust anchors for when someone else's signing
+  breaks
 - **Encrypted DNS for clients:** DNS over TLS (port 853) and DNS over
   HTTPS (`/dns-query`, HTTP/2), TLS 1.3 only, with the post-quantum
   X25519+ML-KEM-768 key exchange preferred (or required, with `-pq-only`)
@@ -71,12 +77,14 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
   cannot turn one question into a flood.
 - **No reach into your own network.** Name servers that claim loopback or
   link-local addresses are ignored.
+- **Cryptographic proof, when asked for.** With `-dnssec validate` a forged
+  or stripped answer from a signed zone is refused, whatever the attacker
+  controls between Peyk and the authoritative servers. Signature checks and
+  NSEC3 hashing per query are capped (KeyTrap, CVE-2023-50387 and
+  CVE-2023-50868).
 
 ## What it does not do
 
-- **DNSSEC validation.** Answers are not cryptographically verified and the
-  AD flag is never set. An attacker who can see or intercept traffic between
-  the resolver and the authoritative servers can still forge answers.
 - DNS over QUIC
 - Local zones (answers written into Peyk itself) and blocklists
 - Per-client rate limiting
@@ -159,6 +167,45 @@ systemd rather than file permissions:
 A new certificate is picked up by `systemctl reload peyk`. The allow list
 applies to encrypted clients too.
 
+## DNSSEC validation
+
+    dnssec validate
+
+Off by default; turn it on in `peyk.conf`. Peyk then asks for signatures
+with every upstream query and follows the chain of trust from the root
+key-signing keys (KSK-2017 and KSK-2024, built in) down to the answer:
+
+- **Secure:** every record set on the way, including each CNAME hop and
+  any proof that a name or type does not exist, is signed by its zone's
+  keys, and each zone's keys match the DS record its parent signed. The
+  client gets AD if it set DO or AD, and with DO the signatures and NSEC
+  records too, so it can check them itself.
+- **Insecure:** the parent proves the zone is not signed (no DS), or it is
+  signed only with algorithms Peyk does not implement, or its NSEC3 uses
+  more than 150 iterations (RFC 9276). Answered normally, without AD. Most
+  of the internet is in this state, and that is fine.
+- **Bogus:** something that should be signed is not, a signature does not
+  verify or has expired, or a zone's keys do not match its DS. The client
+  gets SERVFAIL with an Extended DNS Error (RFC 8914) such as *Signature
+  Expired* or *DNSKEY Missing* and a sentence saying what failed; `dig`
+  shows it. A client that sets CD (checking disabled) gets the data anyway.
+
+When a zone you depend on breaks its signing, which happens to large
+operators too, don't turn validation off. Add a negative trust anchor and
+reload:
+
+    nta example.com
+
+Names at or below it are answered without validation until you take the
+line out again. Forward zones are never validated: they are your own
+servers, usually for names the public DNS does not have.
+
+Validation adds a DS and DNSKEY lookup for each zone on the way, once per
+TTL; results are cached with the answers. The root keys are built in, so a
+root KSK rollover means updating Peyk (or using `-trust-anchor` with a file
+of DS records). Automatic RFC 5011 trust anchor updates are not
+implemented.
+
 ## Forward zones
 
 Names under a forward zone are resolved at your servers, not on the
@@ -201,6 +248,9 @@ GitHub Actions run that built it:
     -qname-minimisation=false   send the full name to every server
     -cookie-secret FILE   DNS cookie secret (32 hex digits), shared by a fleet;
                    default random, changed daily
+    -dnssec validate   validate answers (default off)
+    -nta ZONE      don't validate this zone (negative trust anchor; repeatable)
+    -trust-anchor FILE   DS records to trust instead of the built-in root keys
     -config FILE   file of flags, one per line; reread on SIGHUP
     -version       print the version and exit
 
@@ -216,8 +266,21 @@ wrong letter case, one that logs every question it gets and does DNS
 cookies (including BADCOOKIE and a forged reply), and one that wrongly
 answers NXDOMAIN for empty non-terminals. `tests/smoke.py` then runs the
 functional, poisoning, privacy and fuzz checks against Peyk. Both need
-`dnspython`. `go test` checks the cookie code against the RFC 9018 test
-vectors.
+`dnspython`.
+
+`tests/dnssec-lab.sh` signs a whole tree with ldns (root, TLDs and children
+with RSA, ECDSA P-256 and P-384, Ed25519, NSEC, NSEC3 and opt-out), adds
+zones broken on purpose (expired signatures, a changed record, a DS for the
+wrong key, an algorithm Peyk does not know) and a server that strips
+signatures like an attacker, and serves it all with NSD. `tests/dnssec.py`
+checks every case, and if BIND's `delv` is installed, has it validate the
+same answers independently.
+
+    tests/dnssec-lab.sh ./peyk /tmp/peyk-dnssec && python3 tests/dnssec.py /tmp/peyk-dnssec
+
+`go test` checks signatures against the RFC 6605 and RFC 8080 examples and
+RSA vectors, NSEC3 hashes against RFC 5155, DNS cookies against RFC 9018,
+and fuzzes the DNSSEC record parsers.
 
     tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py /tmp/peyk-lab
 

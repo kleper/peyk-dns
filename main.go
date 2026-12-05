@@ -3,7 +3,7 @@
 // One static binary, no dependencies outside the Go standard library.
 // It walks the DNS tree from the root servers itself (no forwarding),
 // caches what it learns, and answers only the clients you allow.
-// No authoritative data, no DNSSEC validation. See README.md.
+// No authoritative data; DNSSEC validation with -dnssec validate. See README.md.
 package main
 
 import (
@@ -365,6 +365,31 @@ type entry struct {
 	pf    atomic.Bool // a prefetch for it is under way
 	neg   bool
 	rcode int
+
+	// DNSSEC: the RRSIGs over rrs, and the records proving a denial (or
+	// that a wildcard answer is legitimate). Kept only when validating.
+	sigs, proof []rr
+	memo        atomic.Pointer[vmemo] // last validation verdict
+	orig        *entry                // for copies: the cached entry
+}
+
+// copyOut returns a copy of the entry with every TTL set to ttl.
+func (e *entry) copyOut(ttl uint32) *entry {
+	out := &entry{neg: e.neg, rcode: e.rcode, orig: e}
+	for _, src := range []struct {
+		from []rr
+		to   *[]rr
+	}{{e.rrs, &out.rrs}, {e.sigs, &out.sigs}, {e.proof, &out.proof}} {
+		if src.from == nil {
+			continue
+		}
+		*src.to = make([]rr, len(src.from))
+		copy(*src.to, src.from)
+		for i := range *src.to {
+			(*src.to)[i].ttl = ttl
+		}
+	}
+	return out
 }
 
 type cache struct {
@@ -388,12 +413,7 @@ func (c *cache) get(n name, t uint16) (*entry, bool) {
 	if left <= 0 {
 		return nil, false
 	}
-	out := &entry{neg: e.neg, rcode: e.rcode, rrs: make([]rr, len(e.rrs))}
-	copy(out.rrs, e.rrs)
-	for i := range out.rrs {
-		out.rrs[i].ttl = uint32(left)
-	}
-	return out, true
+	return e.copyOut(uint32(left)), true
 }
 
 // staleTTL is the TTL given with stale answers (RFC 8767 suggests 30s).
@@ -408,12 +428,7 @@ func (c *cache) getStale(n name, t uint16) (*entry, bool) {
 	if e == nil || e.exp+c.stale <= time.Now().Unix() {
 		return nil, false
 	}
-	out := &entry{neg: e.neg, rcode: e.rcode, rrs: make([]rr, len(e.rrs))}
-	copy(out.rrs, e.rrs)
-	for i := range out.rrs {
-		out.rrs[i].ttl = staleTTL
-	}
-	return out, true
+	return e.copyOut(staleTTL), true
 }
 
 // nearlyExpired says whether a cached answer has used up 90% of its TTL,
@@ -491,7 +506,8 @@ type resolver struct {
 	nStale, nPrefetch                 atomic.Uint64
 	nMinFallback, nBadCookie          atomic.Uint64
 	prefetch                          bool
-	qmin                              bool // QNAME minimisation (RFC 9156)
+	qmin                              bool       // QNAME minimisation (RFC 9156)
+	dnssec                            *validator // nil: no validation
 }
 
 type call struct {
@@ -503,6 +519,17 @@ type result struct {
 	rrs   []rr
 	rcode int
 	soa   []rr
+	parts []part  // where the answer came from, for DNSSEC
+	sec   verdict // DNSSEC outcome
+}
+
+// part is one piece of an answer: a record set on the way (a CNAME) or at
+// the end, or a denial. owner and typ are what was asked; typ 0 with a
+// negative entry means the name does not exist.
+type part struct {
+	owner name
+	typ   uint16
+	e     *entry
 }
 
 // reqCtx bounds the work done for one client query.
@@ -709,7 +736,7 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 	if edns {
 		opt, cc = r.cookieOpt(a)
 	}
-	q, id, qraw := buildQuery(qname, qtype, edns, opt, false)
+	q, id, qraw := buildQuery(qname, qtype, edns, opt, r.dnssec != nil)
 	if fwd {
 		q[2] |= 0x01 // RD: lets a recursive server behind a forward zone recurse
 	}
@@ -911,12 +938,14 @@ func capTTL(rrs []rr, limit uint32) uint32 {
 
 // classify decides what an upstream reply means and caches what is safe to
 // keep. zone is the zone whose server we asked: nothing outside it is
-// believed, whatever the reply contains.
-func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, rrs []rr, next name, neg *entry, child name) {
+// believed, whatever the reply contains. parts lists the cache entries the
+// answer is made of, for DNSSEC validation.
+func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, rrs []rr, next name, neg *entry, child name, parts []part) {
 	rc := m.rcode()
 	if rc != rcNoError && rc != rcNXDomain {
-		return kLame, nil, "", nil, ""
+		return kLame, nil, "", nil, "", nil
 	}
+	dnssec := r.dnssec != nil
 
 	// 1. Answer, possibly through a CNAME chain that stays inside the zone.
 	cur := qname
@@ -935,21 +964,34 @@ func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, r
 			}
 		}
 		if len(set) > 0 {
-			r.cache.put(cur, qtype, &entry{rrs: set}, capTTL(set, maxTTL))
-			return kAnswer, append(rrs, set...), "", nil, ""
+			e := &entry{rrs: set}
+			if dnssec {
+				e.sigs = covering(m.an, cur, qtype)
+				e.proof = proofRecords(m.ns, zone, false)
+			}
+			r.cache.put(cur, qtype, e, capTTL(set, maxTTL))
+			return kAnswer, append(rrs, set...), "", nil, "", append(parts, part{cur, qtype, e})
 		}
 		if cn == nil {
 			break
 		}
 		one := []rr{*cn}
-		r.cache.put(cur, typeCNAME, &entry{rrs: one}, capTTL(one, maxTTL))
+		e := &entry{rrs: one}
+		if dnssec {
+			e.sigs = covering(m.an, cur, typeCNAME)
+			if len(e.sigs) == 0 {
+				e.proof = dnameRecords(m.an, cur, zone) // synthesised from a DNAME
+			}
+		}
+		r.cache.put(cur, typeCNAME, e, capTTL(one, maxTTL))
 		rrs = append(rrs, one[0])
+		parts = append(parts, part{cur, typeCNAME, e})
 		if cur = cn.target; !isSub(cur, zone) {
 			break
 		}
 	}
 	if len(rrs) > 0 {
-		return kAnswer, rrs, cur, nil, ""
+		return kAnswer, rrs, cur, nil, "", parts
 	}
 
 	// 2. Negative answers. The SOA must belong to the zone we asked.
@@ -965,10 +1007,14 @@ func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, r
 		negTTL = min(soa[0].ttl, binary.BigEndian.Uint32(soa[0].data[len(soa[0].data)-4:]), maxNegTTL)
 		soa[0].ttl = negTTL
 	}
+	var proof []rr
+	if dnssec {
+		proof = proofRecords(m.ns, zone, true)
+	}
 	if rc == rcNXDomain {
-		neg = &entry{rrs: soa, neg: true, rcode: rcNXDomain}
+		neg = &entry{rrs: soa, neg: true, rcode: rcNXDomain, proof: proof}
 		r.cache.put(qname, 0, neg, negTTL)
-		return kNegative, nil, "", neg, ""
+		return kNegative, nil, "", neg, "", []part{{qname, 0, neg}}
 	}
 
 	// 3. Referral to a child zone: strictly below the zone we asked and on
@@ -981,7 +1027,7 @@ func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, r
 				continue
 			}
 			if !isSub(x.name, zone) {
-				return kLame, nil, "", nil, ""
+				return kLame, nil, "", nil, "", nil
 			}
 			if x.name != zone && isSub(qname, x.name) && (child == "" || x.name == child) {
 				child = x.name
@@ -1008,14 +1054,69 @@ func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, r
 			for k, set := range glue {
 				r.glue.put(k.n, k.t, &entry{rrs: set}, max(capTTL(set, maxTTL), minInfraTTL))
 			}
-			return kReferral, nil, "", nil, child
+			if dnssec {
+				r.referralDS(m, child)
+			}
+			return kReferral, nil, "", nil, child, nil
 		}
 	}
 
 	// 4. The name exists but has no data of this type.
-	neg = &entry{rrs: soa, neg: true, rcode: rcNoError}
+	neg = &entry{rrs: soa, neg: true, rcode: rcNoError, proof: proof}
 	r.cache.put(qname, qtype, neg, negTTL)
-	return kNegative, nil, "", neg, ""
+	return kNegative, nil, "", neg, "", []part{{qname, qtype, neg}}
+}
+
+// proofRecords picks the DNSSEC denial records out of an authority
+// section: NSEC and NSEC3 records inside the zone, their signatures, and
+// (withSOA) the SOA's signatures.
+func proofRecords(ns []rr, zone name, withSOA bool) []rr {
+	var out []rr
+	for _, x := range ns {
+		if x.class != 1 || !isSub(x.name, zone) {
+			continue
+		}
+		switch x.typ {
+		case typeNSEC, typeNSEC3:
+			out = append(out, x)
+		case typeRRSIG:
+			if len(x.data) >= 2 {
+				if c := binary.BigEndian.Uint16(x.data); c == typeNSEC || c == typeNSEC3 || (withSOA && c == typeSOA) {
+					out = append(out, x)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// dnameRecords finds the DNAME (and its signatures) a CNAME at n was
+// synthesised from.
+func dnameRecords(an []rr, n, zone name) []rr {
+	var out []rr
+	for _, x := range an {
+		if x.typ == typeDNAME && x.class == 1 && isSub(n, x.name) && x.name != n && isSub(x.name, zone) {
+			out = append(out, x)
+			out = append(out, covering(an, x.name, typeDNAME)...)
+			break
+		}
+	}
+	return out
+}
+
+// referralDS caches the signed DS set a referral carries, which saves the
+// validator a query. (A referral's proof that there is no DS comes without
+// the SOA a proper negative answer has, so that is left to a DS query.)
+func (r *resolver) referralDS(m *msg, child name) {
+	var ds []rr
+	for _, x := range m.ns {
+		if x.typ == typeDS && x.class == 1 && x.name == child {
+			ds = append(ds, x)
+		}
+	}
+	if sigs := covering(m.ns, child, typeDS); len(ds) > 0 && len(sigs) > 0 {
+		r.cache.put(child, typeDS, &entry{rrs: ds, sigs: sigs}, capTTL(ds, maxTTL))
+	}
 }
 
 func labelCount(n name) int {
@@ -1068,7 +1169,7 @@ func minimisedName(qname, known name, count int) name {
 // full name and type go only to the zone that holds the answer. A server
 // that answers a shortened question badly (NXDOMAIN for an empty
 // non-terminal, an error, a CNAME) gets the full question instead.
-func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs []rr, next name, neg *entry, ok bool) {
+func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs []rr, next name, neg *entry, parts []part, ok bool) {
 	start := qname
 	if qtype == typeDS && qname != root {
 		start = qname.parent() // DS records live in the parent zone
@@ -1104,7 +1205,7 @@ steps:
 			}
 			m, err := r.exchange(rc, a, ask, atype)
 			if errors.Is(err, errGiveUp) {
-				return nil, "", nil, false
+				return nil, "", nil, nil, false
 			}
 			if err != nil {
 				continue
@@ -1116,7 +1217,7 @@ steps:
 				var kind int
 				var nx, child name
 				if m.rcode() == rcNoError {
-					kind, _, nx, _, child = r.classify(m, zone, ask, atype)
+					kind, _, nx, _, child, _ = r.classify(m, zone, ask, atype)
 				}
 				switch {
 				case kind == kReferral:
@@ -1129,12 +1230,12 @@ steps:
 				}
 				continue steps
 			}
-			kind, got, nx, ng, child := r.classify(m, zone, qname, qtype)
+			kind, got, nx, ng, child, pp := r.classify(m, zone, qname, qtype)
 			switch kind {
 			case kAnswer:
-				return got, nx, nil, true
+				return got, nx, nil, pp, true
 			case kNegative:
-				return nil, "", ng, true
+				return nil, "", ng, pp, true
 			case kReferral:
 				zone, known = child, child
 				continue steps
@@ -1145,9 +1246,9 @@ steps:
 		if zone != root {
 			r.deleg.del(zone, typeNS)
 		}
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
-	return nil, "", nil, false
+	return nil, "", nil, nil, false
 }
 
 // resolve answers one question from the cache or by iterating.
@@ -1159,6 +1260,7 @@ func (r *resolver) resolve(rc *reqCtx, qname name, qtype uint16, depth int) (res
 	for hop := 0; hop <= maxCNAME; hop++ {
 		if e, ok := r.cache.get(qname, 0); ok { // cached NXDOMAIN
 			res.rcode, res.soa = rcNXDomain, e.rrs
+			res.parts = append(res.parts, part{qname, 0, e})
 			return
 		}
 		if e, ok := r.cache.get(qname, qtype); ok {
@@ -1167,21 +1269,24 @@ func (r *resolver) resolve(rc *reqCtx, qname name, qtype uint16, depth int) (res
 			} else {
 				res.rrs = append(res.rrs, e.rrs...)
 			}
+			res.parts = append(res.parts, part{qname, qtype, e})
 			return
 		}
 		if qtype != typeCNAME {
 			if e, ok := r.cache.get(qname, typeCNAME); ok && !e.neg && len(e.rrs) > 0 {
 				res.rrs = append(res.rrs, e.rrs[0])
+				res.parts = append(res.parts, part{qname, typeCNAME, e})
 				qname = e.rrs[0].target
 				continue
 			}
 		}
-		rrs, next, neg, ok := r.iterate(rc, qname, qtype, depth)
+		rrs, next, neg, pp, ok := r.iterate(rc, qname, qtype, depth)
 		if !ok {
-			res.rrs, res.rcode = nil, rcServFail
+			res.rrs, res.rcode, res.parts = nil, rcServFail, nil
 			return
 		}
 		res.rrs = append(res.rrs, rrs...)
+		res.parts = append(res.parts, pp...)
 		if neg != nil {
 			res.rcode, res.soa = neg.rcode, neg.rrs
 			return
@@ -1207,6 +1312,7 @@ func (r *resolver) staleResult(qname name, qtype uint16) (res result, ok bool) {
 	for hop := 0; hop <= maxCNAME; hop++ {
 		if e, ok := r.cache.getStale(qname, 0); ok {
 			res.rcode, res.soa = rcNXDomain, e.rrs
+			res.parts = append(res.parts, part{qname, 0, e})
 			return res, true
 		}
 		if e, ok := r.cache.getStale(qname, qtype); ok {
@@ -1215,6 +1321,7 @@ func (r *resolver) staleResult(qname name, qtype uint16) (res result, ok bool) {
 			} else {
 				res.rrs = append(res.rrs, e.rrs...)
 			}
+			res.parts = append(res.parts, part{qname, qtype, e})
 			return res, true
 		}
 		e, ok := r.cache.getStale(qname, typeCNAME)
@@ -1222,6 +1329,7 @@ func (r *resolver) staleResult(qname name, qtype uint16) (res result, ok bool) {
 			return res, false
 		}
 		res.rrs = append(res.rrs, e.rrs[0])
+		res.parts = append(res.parts, part{qname, typeCNAME, e})
 		qname = e.rrs[0].target
 	}
 	return res, false
@@ -1235,7 +1343,7 @@ func (r *resolver) lookup(qname name, qtype uint16) result {
 	if _, failed := r.fail.get(qname, qtype); failed {
 		if st, ok := r.staleResult(qname, qtype); ok {
 			r.nStale.Add(1)
-			return st
+			return r.checked(st)
 		}
 		return result{rcode: rcServFail}
 	}
@@ -1267,7 +1375,7 @@ func (r *resolver) lookup(qname name, qtype uint16) result {
 			if c.res.rcode == rcServFail {
 				if st, ok := r.staleResult(qname, qtype); ok {
 					r.nStale.Add(1)
-					return st
+					return r.checked(st)
 				}
 			}
 			return c.res
@@ -1275,7 +1383,7 @@ func (r *resolver) lookup(qname name, qtype uint16) result {
 			slow = nil
 			if st, ok := r.staleResult(qname, qtype); ok {
 				r.nStale.Add(1)
-				return st
+				return r.checked(st)
 			}
 		}
 	}
@@ -1294,6 +1402,14 @@ func (r *resolver) resolveTop(qname name, qtype uint16) result {
 		if r.prefetch && r.cache.nearlyExpired(qname, qtype) {
 			go r.refresh(qname, qtype)
 		}
+	}
+	return r.checked(res)
+}
+
+// checked validates an answer when DNSSEC validation is on.
+func (r *resolver) checked(res result) result {
+	if r.dnssec != nil && res.rcode != rcServFail && len(res.parts) > 0 {
+		res.sec = r.validate(&res)
 	}
 	return res
 }
@@ -1430,6 +1546,21 @@ func (r *resolver) handle(req []byte, udp bool, client netip.Addr) (resp []byte)
 		}
 	}
 
+	// DNSSEC: a bogus answer becomes SERVFAIL with the reason, unless the
+	// client set CD (checking disabled) to see it anyway. AD is set for
+	// validated answers when the client shows it understands (DO or AD).
+	cd := flags&0x0010 != 0
+	var ede *verdict
+	if res.sec.st == secBogus && !cd {
+		v := res.sec
+		ede, res = &v, result{rcode: rcServFail}
+	}
+	ad := res.sec.st == secSecure && (m.do || flags&0x0020 != 0)
+	an, ns := res.rrs, res.soa
+	if m.do && res.sec.st != secNone {
+		an, ns = dnssecSections(res)
+	}
+
 	build := func(an, ns []rr, tc bool) []byte {
 		p := packer{buf: make([]byte, 12, 512), comp: make(map[name]int, 8)}
 		copy(p.buf, req[:2])
@@ -1452,13 +1583,30 @@ func (r *resolver) handle(req []byte, udp bool, client netip.Addr) (resp []byte)
 				opts = binary.BigEndian.AppendUint16(opts, uint16(len(cookieOut)))
 				opts = append(opts, cookieOut...)
 			}
-			p.buf = append(p.buf, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, byte(res.rcode>>4), 0, 0, 0, byte(len(opts)>>8), byte(len(opts)))
+			if ede != nil {
+				text := ede.why
+				if len(text) > 200 {
+					text = text[:200]
+				}
+				opts = binary.BigEndian.AppendUint16(opts, optEDE)
+				opts = binary.BigEndian.AppendUint16(opts, uint16(2+len(text)))
+				opts = binary.BigEndian.AppendUint16(opts, ede.ede)
+				opts = append(opts, text...)
+			}
+			var doFlag byte
+			if m.do {
+				doFlag = 0x80
+			}
+			p.buf = append(p.buf, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, byte(res.rcode>>4), 0, doFlag, 0, byte(len(opts)>>8), byte(len(opts)))
 			p.buf = append(p.buf, opts...)
 			nar = 1
 		}
-		f := 0x8080 | flags&0x0100 | uint16(res.rcode&0xF) // QR, RA, RD as asked
+		f := 0x8080 | flags&0x0110 | uint16(res.rcode&0xF) // QR, RA; RD and CD as asked
 		if tc {
 			f |= 0x0200
+		}
+		if ad {
+			f |= 0x0020
 		}
 		binary.BigEndian.PutUint16(p.buf[2:], f)
 		binary.BigEndian.PutUint16(p.buf[4:], 1)
@@ -1467,10 +1615,33 @@ func (r *resolver) handle(req []byte, udp bool, client netip.Addr) (resp []byte)
 		binary.BigEndian.PutUint16(p.buf[10:], uint16(nar))
 		return p.buf
 	}
-	if resp = build(res.rrs, res.soa, false); len(resp) > limit {
+	if resp = build(an, ns, false); len(resp) > limit {
 		resp = build(nil, nil, true)
 	}
 	return resp
+}
+
+// dnssecSections lays out an answer for a client that asked for DNSSEC
+// records (DO): each record set with its signatures, and the denial or
+// wildcard proofs in the authority section.
+func dnssecSections(res result) (an, ns []rr) {
+	for _, p := range res.parts {
+		if p.e.neg {
+			ns = append(append(ns, p.e.rrs...), p.e.proof...)
+			continue
+		}
+		var dname, rest []rr
+		for _, x := range p.e.proof {
+			if x.typ == typeDNAME || (x.typ == typeRRSIG && len(x.data) >= 2 && binary.BigEndian.Uint16(x.data) == typeDNAME) {
+				dname = append(dname, x)
+			} else {
+				rest = append(rest, x)
+			}
+		}
+		an = append(append(append(an, dname...), p.e.rrs...), p.e.sigs...)
+		ns = append(ns, rest...)
+	}
+	return an, ns
 }
 
 // ---------------------------------------------------------------- server
@@ -1641,6 +1812,8 @@ type settings struct {
 	pqOnly                 bool
 	qmin                   bool
 	cookieSecret           string
+	dnssec, trustAnchor    string
+	nta                    listFlag
 	size                   int
 	only4, prefetch        bool
 	stale                  time.Duration
@@ -1703,6 +1876,9 @@ func parseArgs(args []string) (*settings, error) {
 	fs.BoolVar(&st.pqOnly, "pq-only", false, "refuse TLS clients that cannot use the post-quantum X25519MLKEM768 key exchange")
 	fs.BoolVar(&st.qmin, "qname-minimisation", true, "tell each server only as much of the name as it needs (RFC 9156)")
 	fs.StringVar(&st.cookieSecret, "cookie-secret", "", "file with the 128-bit DNS cookie secret as 32 hex digits; servers sharing it accept each other's cookies (default: random, changed daily); reread on SIGHUP")
+	fs.StringVar(&st.dnssec, "dnssec", "off", "DNSSEC: off, or validate (answers that fail validation get SERVFAIL)")
+	fs.StringVar(&st.trustAnchor, "trust-anchor", "", "file of DS records to use as trust anchors instead of the built-in root KSKs (for labs)")
+	fs.Var(&st.nta, "nta", "negative trust anchor: a zone not to validate, for when its signing is broken; repeatable; reread on SIGHUP")
 	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
 	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -1717,7 +1893,25 @@ func parseArgs(args []string) (*settings, error) {
 	if (len(st.dot) > 0 || len(st.doh) > 0) && (st.tlsCert == "" || st.tlsKey == "") {
 		return st, errors.New("-dot and -doh need -tls-cert and -tls-key")
 	}
+	if st.dnssec != "off" && st.dnssec != "validate" {
+		return st, fmt.Errorf("-dnssec must be off or validate, not %q", st.dnssec)
+	}
+	if _, err := st.ntas(); err != nil {
+		return st, err
+	}
 	return st, nil
+}
+
+func (st *settings) ntas() ([]name, error) {
+	var out []name
+	for _, s := range st.nta {
+		n, err := parseName(s)
+		if err != nil {
+			return nil, fmt.Errorf("bad -nta %q", s)
+		}
+		out = append(out, n)
+	}
+	return out, nil
 }
 
 func (st *settings) acl() (acl, error) {
@@ -1783,12 +1977,20 @@ func (r *resolver) reload(old *settings) *settings {
 			log.Printf("reload: TLS certificate reloaded")
 		}
 	}
+	if r.dnssec != nil {
+		ntas, _ := st.ntas()
+		r.dnssec.setNTA(ntas)
+		r.dnssec.flush()
+		if len(ntas) > 0 {
+			log.Printf("reload: not validating %v (negative trust anchors)", ntas)
+		}
+	}
 	r.cache.setMax(st.size)
 	r.deleg.setMax(st.size / 4)
 	r.glue.setMax(st.size / 4)
 	r.fail.setMax(st.size / 4)
-	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward, st.dot, st.doh, st.pqOnly, st.qmin) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward, old.dot, old.doh, old.pqOnly, old.qmin) {
-		log.Printf("reload: -listen, -root, -forward, -dot, -doh, -pq-only, -qname-minimisation, -4 and -port only change on restart")
+	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward, st.dot, st.doh, st.pqOnly, st.qmin, st.dnssec, st.trustAnchor) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward, old.dot, old.doh, old.pqOnly, old.qmin, old.dnssec, old.trustAnchor) {
+		log.Printf("reload: -listen, -root, -forward, -dot, -doh, -pq-only, -qname-minimisation, -dnssec, -trust-anchor, -4 and -port only change on restart")
 	}
 	log.Printf("reloaded: %d client networks allowed, cache size %d; cache kept", len(allow), st.size)
 	return st
@@ -1836,6 +2038,23 @@ func main() {
 		log.Printf("forwarding %s to %v", f.zone, f.addrs)
 	}
 	fwdAll.Store(&r)
+	if st.dnssec == "validate" {
+		anchors, err := loadAnchors(st.trustAnchor)
+		if err != nil {
+			log.Fatal(err)
+		}
+		ntas, _ := st.ntas()
+		r.dnssec = newValidator(anchors, ntas)
+		var zs []string
+		for z := range anchors {
+			zs = append(zs, z.String())
+		}
+		sort.Strings(zs)
+		log.Printf("DNSSEC validation on; trust anchors for %s", strings.Join(zs, " "))
+		if len(ntas) > 0 {
+			log.Printf("not validating %v (negative trust anchors)", ntas)
+		}
+	}
 	if !st.only4 {
 		// Connecting a UDP socket sends nothing; it only checks for a route.
 		if c, err := net.Dial("udp6", "[2001:500:2f::f]:53"); err == nil {
@@ -1948,14 +2167,21 @@ func main() {
 			st = r.reload(st)
 		case syscall.SIGUSR2:
 			n := r.cache.flush() + r.deleg.flush() + r.glue.flush() + r.fail.flush()
+			if r.dnssec != nil {
+				r.dnssec.flush()
+			}
 			log.Printf("cache flushed (%d record sets dropped)", n)
 		case syscall.SIGUSR1:
 			r.cache.mu.RLock()
 			n := len(r.cache.m)
 			r.cache.mu.RUnlock()
-			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d, minimisation fallbacks %d, upstream BADCOOKIE retries %d, encrypted sessions %d post-quantum / %d classical",
+			var sec, insec, bogus uint64
+			if r.dnssec != nil {
+				sec, insec, bogus = r.dnssec.nSecure.Load(), r.dnssec.nInsecure.Load(), r.dnssec.nBogus.Load()
+			}
+			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d, minimisation fallbacks %d, upstream BADCOOKIE retries %d, dnssec secure %d, dnssec insecure %d, dnssec bogus %d, encrypted sessions %d post-quantum / %d classical",
 				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n,
-				r.nMinFallback.Load(), r.nBadCookie.Load(), pqConns.Load(), classicConns.Load())
+				r.nMinFallback.Load(), r.nBadCookie.Load(), sec, insec, bogus, pqConns.Load(), classicConns.Load())
 		default:
 			log.Printf("%v, exiting", s)
 			return

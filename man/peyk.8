@@ -84,6 +84,24 @@ RFC 9018), as 32 hex digits. Resolvers that share it accept each other's
 cookies. When it changes on SIGHUP the old one stays valid. Default: a
 random secret, replaced daily.
 .TP
+.BI \-dnssec " mode"
+.B off
+(the default) or
+.BR validate :
+check answers against the DNSSEC chain of trust from the root. Validated
+answers get the AD flag (when the client sets DO or AD); answers that fail
+get SERVFAIL with an Extended DNS Error (RFC 8914) giving the reason, unless
+the client set CD. Zones proven unsigned, or signed only with algorithms
+Peyk does not implement, are answered without AD. Needs a restart.
+.TP
+.BI \-nta " zone"
+Negative trust anchor: do not validate this zone or anything below it, for
+when its signing is broken. May be given more than once. Reread on SIGHUP.
+.TP
+.BI \-trust\-anchor " file"
+DS records (zone file form, one per line) to use as trust anchors instead
+of the built-in root keys KSK-2017 (20326) and KSK-2024 (38696).
+.TP
 .BI \-config " file"
 Read flags from this file, one per line, without the leading dash
 (\fBallow 10.0.0.0/8\fR). Lines starting with # are comments. Flags on the
@@ -122,15 +140,21 @@ Flush the cache.
 .TP
 .B SIGUSR1
 Log query, cache-hit, upstream, failure, stale-answer, prefetch, QNAME
-minimisation fallback and BADCOOKIE counters.
+minimisation fallback, BADCOOKIE and DNSSEC (secure, insecure, bogus)
+counters.
 .SH SECURITY
 Each upstream query uses a random source port, random ID, random letter
-case and a DNS cookie, and replies must match all of them. Records are accepted only from
+case and a DNS cookie, and replies must match all of them. With
+.B \-dnssec validate
+forged or stripped answers from signed zones are refused; signature checks
+and NSEC3 hashes per query are capped. Records are accepted only from
 servers inside their own zone, glue is never served to clients, and the
 work done per client query is capped.
 .SH LIMITATIONS
-No DNSSEC validation, so answers are not cryptographically verified. No DNS
-over QUIC, local zones, blocklists or per-client rate limiting.
+DNSSEC validation is off unless asked for. No RFC 5011 automatic trust
+anchor updates, Ed448 or SHA-1 signatures (zones using only those are
+treated as unsigned). No DNS over QUIC, local zones, blocklists or
+per-client rate limiting.
 .SH EXAMPLES
 Serve a private network:
 .PP
