@@ -63,6 +63,9 @@ nfpms:
       postremove: packaging/postremove.sh
 
 release:
+  # Releases are published from the GitHub web page; this replaces the
+  # empty notes there with the header below and attaches the files.
+  mode: replace
   github:
     owner: mhmtkcn
     name: peyk-dns
