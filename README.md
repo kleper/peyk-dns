@@ -20,6 +20,9 @@ server that issues the answers.
 - **Serve-stale** (RFC 8767): when an authority is down or slow, clients
   get the last good answer (TTL 30) after at most 1.8 seconds instead of
   SERVFAIL, for up to a day after it expired (`-stale`)
+- **Encrypted DNS for clients:** DNS over TLS (port 853) and DNS over
+  HTTPS (`/dns-query`, HTTP/2), TLS 1.3 only, with the post-quantum
+  X25519+ML-KEM-768 key exchange preferred (or required, with `-pq-only`)
 - **Forward zones:** send `corp.example` or `10.in-addr.arpa` to your own
   servers (`-forward corp.example=10.0.0.53`) for split DNS
 - **Prefetch:** a popular answer asked for in the last 10% of its TTL is
@@ -56,7 +59,7 @@ server that issues the answers.
 - **DNSSEC validation.** Answers are not cryptographically verified and the
   AD flag is never set. An attacker who can see or intercept traffic between
   the resolver and the authoritative servers can still forge answers.
-- DNS over TLS, HTTPS or QUIC
+- DNS over QUIC
 - Local zones (answers written into Peyk itself) and blocklists
 - QNAME minimisation
 - Per-client rate limiting
@@ -107,6 +110,38 @@ To serve a network, edit `/etc/peyk/peyk.conf`:
 then `systemctl restart peyk` (a new listen address needs a restart; a new
 allow list only needs `systemctl reload peyk`).
 
+## Encrypted DNS, post-quantum
+
+    dot 10.0.0.53:853
+    doh 10.0.0.53:443
+    tls-cert /etc/peyk/tls.crt
+    tls-key /run/credentials/peyk.service/tls.key
+
+Queries over DNS over TLS and DNS over HTTPS are encrypted with TLS 1.3, and
+Peyk prefers the hybrid **X25519MLKEM768** key exchange: classical X25519
+combined with ML-KEM-768 (FIPS 203). Someone who records the traffic today
+and gets a quantum computer later still can't read it, because breaking it
+would need both X25519 and ML-KEM broken. Current Chrome, Firefox, Safari
+and Go clients already offer it; older clients fall back to X25519. Set
+`pq-only true` to refuse them instead. `kill -USR1` shows how many sessions
+used each.
+
+The certificate itself is still ECDSA or RSA, like every certificate on the
+web today: it proves who the server is at connection time, which a future
+quantum computer can't undo. Post-quantum certificates will follow when
+certificate authorities issue them.
+
+The service runs as a throwaway user, so give it the private key through
+systemd rather than file permissions:
+
+    systemctl edit peyk
+
+    [Service]
+    LoadCredential=tls.key:/etc/peyk/tls.key
+
+A new certificate is picked up by `systemctl reload peyk`. The allow list
+applies to encrypted clients too.
+
 ## Forward zones
 
 Names under a forward zone are resolved at your servers, not on the
@@ -128,7 +163,7 @@ answered locally with NXDOMAIN. An address may carry a port
 Every file in a release comes with SLSA build provenance, signed by the
 GitHub Actions run that built it:
 
-    gh attestation verify peyk_0.4.1_amd64.deb --owner mhmtkcn
+    gh attestation verify peyk_0.5.0_amd64.deb --owner mhmtkcn
 
 ## Flags
 
@@ -139,6 +174,10 @@ GitHub Actions run that built it:
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
+    -dot ADDR      DNS over TLS on this address (repeatable)
+    -doh ADDR      DNS over HTTPS on this address, at /dns-query (repeatable)
+    -tls-cert FILE, -tls-key FILE   certificate and key for -dot and -doh
+    -pq-only       refuse TLS clients without the post-quantum key exchange
     -forward ZONE=ADDR[,ADDR]   resolve ZONE at these servers (repeatable)
     -stale DUR     serve expired answers for up to this long when lookups fail (default 24h, 0 = off)
     -prefetch=false   don't refresh popular answers before they expire

@@ -1,4 +1,4 @@
-.TH PEYK 8 "2026-12-05" "Peyk DNS 0.4.1" "System Administration"
+.TH PEYK 8 "2026-12-05" "Peyk DNS 0.5.0" "System Administration"
 .SH NAME
 peyk \- small recursive-only DNS resolver
 .SH SYNOPSIS
@@ -32,6 +32,28 @@ Client network allowed to query. May be given more than once. Giving it
 replaces the default list (loopback, 10.0.0.0/8, 172.16.0.0/12,
 192.168.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10). Never allow
 0.0.0.0/0 on a public address.
+.TP
+.BI \-dot " addr"
+Serve DNS over TLS (RFC 7858) on this address, usually port 853. May be
+given more than once.
+.TP
+.BI \-doh " addr"
+Serve DNS over HTTPS (RFC 8484) at
+.B /dns-query
+on this address, usually port 443, over HTTP/2 or HTTP/1.1. May be given
+more than once.
+.TP
+.BI \-tls\-cert " file" "\fR, \fP" \-tls\-key " file"
+Certificate chain and private key (PEM) for
+.B \-dot
+and
+.BR \-doh .
+Reread on SIGHUP.
+.TP
+.B \-pq\-only
+TLS 1.3 is always required, and the hybrid post-quantum key exchange
+X25519MLKEM768 is always preferred. With this flag, clients that cannot
+use it are refused.
 .TP
 .BI \-forward " zone=addr[,addr...]"
 Resolve names at or below

@@ -1442,6 +1442,9 @@ func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
 type settings struct {
 	listen, allowed, roots listFlag
 	forward                listFlag
+	dot, doh               listFlag
+	tlsCert, tlsKey        string
+	pqOnly                 bool
 	size                   int
 	only4, prefetch        bool
 	stale                  time.Duration
@@ -1497,6 +1500,11 @@ func parseArgs(args []string) (*settings, error) {
 	fs.BoolVar(&st.prefetch, "prefetch", true, "refresh popular answers shortly before they expire")
 	fs.UintVar(&st.port, "port", 53, "upstream server port (for labs and testing)")
 	fs.Var(&st.forward, "forward", "ZONE=ADDR[,ADDR...]: resolve this zone at these servers instead of the public DNS; repeatable")
+	fs.Var(&st.dot, "dot", "address for DNS over TLS (RFC 7858), e.g. 10.0.0.53:853; repeatable; needs -tls-cert and -tls-key")
+	fs.Var(&st.doh, "doh", "address for DNS over HTTPS (RFC 8484) at /dns-query, e.g. 10.0.0.53:443; repeatable; needs -tls-cert and -tls-key")
+	fs.StringVar(&st.tlsCert, "tls-cert", "", "certificate chain (PEM) for DNS over TLS and HTTPS; reread on SIGHUP")
+	fs.StringVar(&st.tlsKey, "tls-key", "", "private key (PEM) for the certificate")
+	fs.BoolVar(&st.pqOnly, "pq-only", false, "refuse TLS clients that cannot use the post-quantum X25519MLKEM768 key exchange")
 	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
 	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -1507,6 +1515,9 @@ func parseArgs(args []string) (*settings, error) {
 	}
 	if st.size < 100 {
 		return st, errors.New("-cache must be at least 100")
+	}
+	if (len(st.dot) > 0 || len(st.doh) > 0) && (st.tlsCert == "" || st.tlsKey == "") {
+		return st, errors.New("-dot and -doh need -tls-cert and -tls-key")
 	}
 	return st, nil
 }
@@ -1560,12 +1571,19 @@ func (r *resolver) reload(old *settings) *settings {
 		return old
 	}
 	clients.Store(&allow)
+	if st.tlsCert != "" && certificate.Load() != nil {
+		if err := loadCertificate(st.tlsCert, st.tlsKey); err != nil {
+			log.Printf("reload: keeping the old TLS certificate: %v", err)
+		} else {
+			log.Printf("reload: TLS certificate reloaded")
+		}
+	}
 	r.cache.setMax(st.size)
 	r.deleg.setMax(st.size / 4)
 	r.glue.setMax(st.size / 4)
 	r.fail.setMax(st.size / 4)
-	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward) {
-		log.Printf("reload: -listen, -root, -forward, -4 and -port only change on restart")
+	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward, st.dot, st.doh, st.pqOnly) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward, old.dot, old.doh, old.pqOnly) {
+		log.Printf("reload: -listen, -root, -forward, -dot, -doh, -pq-only, -4 and -port only change on restart")
 	}
 	log.Printf("reloaded: %d client networks allowed, cache size %d; cache kept", len(allow), st.size)
 	return st
@@ -1675,6 +1693,33 @@ func main() {
 			bound++
 		}
 	}
+	if len(st.dot) > 0 || len(st.doh) > 0 {
+		if err := loadCertificate(st.tlsCert, st.tlsKey); err != nil {
+			log.Fatal(err)
+		}
+		kx := "X25519MLKEM768 preferred"
+		if st.pqOnly {
+			kx = "X25519MLKEM768 only"
+		}
+		for _, a := range st.dot {
+			l, err := net.Listen("tcp", a)
+			if err != nil {
+				log.Fatalf("-dot %s: %v", a, err)
+			}
+			go r.serveDoT(l, st.pqOnly)
+			log.Printf("DNS over TLS on %s (TLS 1.3, %s)", a, kx)
+			bound++
+		}
+		for _, a := range st.doh {
+			l, err := net.Listen("tcp", a)
+			if err != nil {
+				log.Fatalf("-doh %s: %v", a, err)
+			}
+			go r.serveDoH(l, st.pqOnly)
+			log.Printf("DNS over HTTPS on https://%s/dns-query (TLS 1.3, %s)", a, kx)
+			bound++
+		}
+	}
 	if bound == 0 {
 		log.Fatal("could not listen on any address")
 	}
@@ -1693,8 +1738,8 @@ func main() {
 			r.cache.mu.RLock()
 			n := len(r.cache.m)
 			r.cache.mu.RUnlock()
-			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d",
-				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n)
+			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d, encrypted sessions %d post-quantum / %d classical",
+				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n, pqConns.Load(), classicConns.Load())
 		default:
 			log.Printf("%v, exiting", s)
 			return

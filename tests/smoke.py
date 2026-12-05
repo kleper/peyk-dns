@@ -77,6 +77,27 @@ r=q('1.1.168.192.in-addr.arpa','PTR'); ok('other private reverse zones still ans
 r=q('web.corp.internal','A'); ok('CNAME from a forward zone into the public tree is followed', a(r)==['192.0.2.10'])
 r=q('nope.corp.internal','A'); ok('NXDOMAIN inside a forward zone', r.rcode()==R.NXDOMAIN)
 
+# encrypted DNS: DoT and DoH with a full recursive lookup behind them
+import ssl
+ctx=ssl.create_default_context(cafile=sys.argv[1]+'/tls.crt') if len(sys.argv)>1 else None
+if ctx:
+    r=dns.query.tls(dns.message.make_query('www.example.com','A'),'127.0.0.1',port=5853,ssl_context=ctx,server_hostname='127.0.0.1',timeout=10)
+    ok('DNS over TLS: recursive answer', a(r)==['192.0.2.10'])
+    import urllib.request, base64
+    w=dns.message.make_query('alias.example.com','A'); w.id=0
+    u='https://127.0.0.1:5443/dns-query?dns='+base64.urlsafe_b64encode(w.to_wire()).decode().rstrip('=')
+    resp=urllib.request.urlopen(u,context=ctx,timeout=10)
+    r=dns.message.from_wire(resp.read())
+    ok('DNS over HTTPS (GET): recursive answer through a CNAME', resp.headers['Content-Type']=='application/dns-message' and a(r)==['192.0.2.10'])
+    req=urllib.request.Request('https://127.0.0.1:5443/dns-query',data=dns.message.make_query('www.example.com','AAAA').to_wire(),headers={'Content-Type':'application/dns-message'})
+    r=dns.message.from_wire(urllib.request.urlopen(req,context=ctx,timeout=10).read())
+    ok('DNS over HTTPS (POST)', a(r,T.AAAA)==['2001:db8::10'])
+    s2=socket.create_connection(('127.0.0.1',5853)); s2.settimeout(3)
+    s2.sendall(b'\x00\x10'+b'\x00'*16)
+    try: got=s2.recv(10)
+    except Exception: got=b''
+    ok('plain DNS sent to the TLS port gets nothing', got==b'' or not got.startswith(b'\x00')); s2.close()
+
 # reload (SIGHUP) and flush (SIGUSR2)
 import signal
 T=sys.argv[1] if len(sys.argv)>1 else None  # the lab directory, for the signal tests
@@ -84,20 +105,20 @@ if T:
     pid=int(open(T+'/peyk.pid').read()); logf=T+'/peyk.log'
     def log(): return open(logf).read()
     os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
-    before=int(log().rsplit('cached sets ',1)[1].split()[0])
+    before=int(log().rsplit('cached sets ',1)[1].split()[0].rstrip(','))
     with open(T+'/peyk.conf','a') as f: f.write('allow 127.0.0.50/32\n')
     os.kill(pid, signal.SIGHUP); time.sleep(0.3)
     try: r=q('www.example.com','A',src='127.0.0.50',timeout=2); ok('SIGHUP: newly allowed client answered', a(r)==['192.0.2.10'])
     except dns.exception.Timeout: ok('SIGHUP: newly allowed client answered', False)
     os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
-    after=int(log().rsplit('cached sets ',1)[1].split()[0])
+    after=int(log().rsplit('cached sets ',1)[1].split()[0].rstrip(','))
     ok('reload kept the cache (%d sets before, %d after)' % (before, after), before > 0 and after >= before)
     open(T+'/peyk.conf','a').write('cache nonsense\n'); os.kill(pid, signal.SIGHUP); time.sleep(0.3)
     try: r=q('www.example.com','A',src='127.0.0.50',timeout=2); ok('bad config on reload: refused, old settings stay', 'reload failed' in log() and a(r)==['192.0.2.10'])
     except dns.exception.Timeout: ok('bad config on reload: refused, old settings stay', False)
     os.kill(pid, signal.SIGUSR2); time.sleep(0.3)
     os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
-    ok('SIGUSR2 flushes the cache', 'cache flushed' in log() and log().rsplit('cached sets ',1)[1].split()[0] == '0')
+    ok('SIGUSR2 flushes the cache', 'cache flushed' in log() and log().rsplit('cached sets ',1)[1].split()[0].rstrip(',') == '0')
     r=q('www.example.com','A'); ok('resolves again from the roots after a flush', a(r)==['192.0.2.10'])
 
 # serve-stale (RFC 8767) and prefetch
@@ -105,8 +126,8 @@ if T:
     import subprocess
     def stats():
         os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
-        line=log().rsplit('queries ',1)[1]
-        return {k: int(v) for v,k in [(x.split()[-1], ' '.join(x.split()[:-1])) for x in ('queries '+line.split('\n')[0]).split(', ')]}
+        line=log().rsplit('queries ',1)[1].split('\n')[0].split(', encrypted')[0]
+        return {k: int(v) for v,k in [(x.split()[-1], ' '.join(x.split()[:-1])) for x in ('queries '+line).split(', ')]}
     r=q('short.sub.example.com','A'); ok('short-TTL record cached', a(r)==['192.0.2.97'])
     subprocess.run(['pkill','-STOP','-f','127.0.0.6:5300'])
     time.sleep(3)

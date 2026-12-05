@@ -4,6 +4,16 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- DNS over TLS (`-dot`, RFC 7858) and DNS over HTTPS (`-doh`, RFC 8484, HTTP/2), TLS 1.3 only, preferring the post-quantum hybrid key exchange X25519MLKEM768; `-pq-only` refuses clients without it
+- SIGUSR1 counts encrypted sessions by key exchange
+- The TLS certificate is reloaded on SIGHUP
+
+### Changed
+- Built with Go 1.25
+
 ## [0.4.1] - 2026-12-05
 
 ### Fixed
@@ -46,6 +56,7 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.5.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.5.0
 [0.4.1]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.1
 [0.4.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.3.0

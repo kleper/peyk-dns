@@ -99,6 +99,8 @@ done
 "$FERMAN" -listen 127.0.0.10:5301 -zones "$T/corp" -rrl 0 > "$T/corp.log" 2>&1 & echo $! >> "$T/pids"
 python3 "$HERE/badservers.py" > "$T/bad.log" 2>&1 & echo $! >> "$T/pids"
 printf '# Peyk settings for the lab\nallow 127.0.0.1/32\nforward corp.internal=127.0.0.10:5301\nforward 10.in-addr.arpa=127.0.0.10:5301\n' > "$T/peyk.conf"
-"$PEYK" -config "$T/peyk.conf" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=peyk-lab \
+  -addext subjectAltName=IP:127.0.0.1 -keyout "$T/tls.key" -out "$T/tls.crt" 2>/dev/null
+"$PEYK" -config "$T/peyk.conf" -dot 127.0.0.1:5853 -doh 127.0.0.1:5443 -tls-cert "$T/tls.crt" -tls-key "$T/tls.key" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
 cat "$T/peyk.pid" >> "$T/pids"
 sleep 1
