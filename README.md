@@ -128,7 +128,7 @@ answered locally with NXDOMAIN. An address may carry a port
 Every file in a release comes with SLSA build provenance, signed by the
 GitHub Actions run that built it:
 
-    gh attestation verify peyk_0.4.0_amd64.deb --owner mhmtkcn
+    gh attestation verify peyk_0.4.1_amd64.deb --owner mhmtkcn
 
 ## Flags
 

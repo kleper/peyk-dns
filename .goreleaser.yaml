@@ -29,6 +29,7 @@ archives:
       - CHANGELOG.md
       - man/peyk.8
       - peyk.service
+      - peyk.conf
 
 checksum:
   name_template: SHA256SUMS

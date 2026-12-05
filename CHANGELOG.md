@@ -4,6 +4,12 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.4.1] - 2026-12-05
+
+### Fixed
+- The release archives now include `peyk.conf`. Since 0.2.0 the systemd unit starts Peyk with `-config /etc/peyk/peyk.conf`, which the .deb and .rpm packages install but installs from the archive (AUR, by hand) did not have, so the service would not start
+- The AUR package installs `/etc/peyk/peyk.conf` and keeps local changes to it on upgrade
+
 ## [0.4.0] - 2026-12-05
 
 ### Added
@@ -40,6 +46,7 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.4.1]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.1
 [0.4.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.0
 [0.3.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.2.0

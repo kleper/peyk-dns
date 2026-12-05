@@ -1,6 +1,6 @@
 # Maintainer: Mehmet Akcin <mhmtkcn at users dot noreply dot github dot com>
 pkgname=peyk-bin
-pkgver=0.1.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="Small recursive-only DNS resolver"
 arch=('x86_64' 'aarch64')
@@ -8,13 +8,15 @@ url="https://github.com/mhmtkcn/peyk-dns"
 license=('BSD-3-Clause')
 provides=('peyk')
 conflicts=('peyk')
+backup=('etc/peyk/peyk.conf')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_amd64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_arm64.tar.gz")
-sha256sums_x86_64=('2764863b74ddc91833e47feee5a1cbb708f57c5c469387be977be3c879b85219')
-sha256sums_aarch64=('b8c395bdab0a26f9bde90bfcdafb463e031a19a87f93fb2db73f994b01c7c044')
+sha256sums_x86_64=('fb6ee6f65bd99f48f49fe3b18440fcf7102c3309005c05d143f3144c5e1b7d82')
+sha256sums_aarch64=('21f9b5a54a2398170ea9843678ab7799867cd8162507f79a741f77179f2ede15')
 
 package() {
   install -Dm755 peyk "$pkgdir/usr/bin/peyk"
+  install -Dm644 peyk.conf "$pkgdir/etc/peyk/peyk.conf"
   install -Dm644 man/peyk.8 "$pkgdir/usr/share/man/man8/peyk.8"
   sed 's|/usr/local/bin/|/usr/bin/|g' peyk.service > peyk.service.packaged
   install -Dm644 peyk.service.packaged "$pkgdir/usr/lib/systemd/system/peyk.service"
