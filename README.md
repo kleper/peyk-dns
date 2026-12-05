@@ -61,6 +61,28 @@ Needs Go 1.22 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
 
 ## Install
 
+### From a package
+
+Download the package for your system from the
+[latest release](https://github.com/mhmtkcn/peyk-dns/releases/latest), then:
+
+    sudo apt install ./peyk_0.1.0_amd64.deb        # Debian, Ubuntu
+    sudo dnf install ./peyk-0.1.0-1.x86_64.rpm     # Fedora, RHEL, Rocky, Alma
+
+ARM64 packages (`arm64` / `aarch64`) are there too. Each release also has
+plain `.tar.gz` archives and a `SHA256SUMS` file.
+
+On macOS, or with Homebrew on Linux:
+
+    brew install mhmtkcn/tap/peyk
+
+The package installs the binary to `/usr/bin`, a systemd unit and the man
+page (`man peyk`). It does not start the service. It listens on 127.0.0.1 by
+default. Start it with `sudo systemctl enable --now peyk`, and edit the unit
+as described below to serve a network.
+
+### From source
+
     install -m 755 peyk /usr/local/bin/
     cp peyk.service /etc/systemd/system/
     systemctl enable --now peyk
@@ -79,6 +101,7 @@ To serve a network, edit the `ExecStart` line in the unit:
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
+    -version       print the version and exit
 
 Giving `-allow` replaces the default list. Do not allow `0.0.0.0/0` on a
 public address: that makes an open resolver.

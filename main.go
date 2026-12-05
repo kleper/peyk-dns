@@ -28,6 +28,9 @@ import (
 	"time"
 )
 
+// version is set at build time with -ldflags "-X main.version=..."
+var version = "dev"
+
 const (
 	typeA     = 1
 	typeNS    = 2
@@ -1231,7 +1234,12 @@ func main() {
 	size := flag.Int("cache", 200000, "maximum number of cached record sets")
 	only4 := flag.Bool("4", false, "query upstream servers over IPv4 only")
 	port := flag.Uint("port", 53, "upstream server port (for labs and testing)")
+	showVersion := flag.Bool("version", false, "print the version and exit")
 	flag.Parse()
+	if *showVersion {
+		fmt.Println("peyk", version)
+		return
+	}
 	log.SetFlags(0)
 
 	r := &resolver{cache: newCache(*size), deleg: newCache(*size / 4), glue: newCache(*size / 4),

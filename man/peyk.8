@@ -1,0 +1,78 @@
+.TH PEYK 8 "2026-12-05" "Peyk DNS 0.1.0" "System Administration"
+.SH NAME
+peyk \- small recursive-only DNS resolver
+.SH SYNOPSIS
+.B peyk
+[\fB\-listen\fR \fIaddr\fR]...
+[\fB\-allow\fR \fIcidr\fR]...
+[\fB\-cache\fR \fIn\fR]
+[\fB\-4\fR]
+.br
+.B peyk \-version
+.SH DESCRIPTION
+.B peyk
+resolves DNS queries for its clients by asking the internet's name servers
+itself, starting at the root servers and following delegations. It caches
+positive and negative answers. It holds no zones of its own and forwards to
+nobody.
+.PP
+By default it listens on loopback only and answers only loopback and
+private address ranges. Clients outside the allowed networks get no reply.
+.SH OPTIONS
+.TP
+.BI \-listen " addr"
+Address and port to listen on, for UDP and TCP. May be given more than
+once. Default:
+.B 127.0.0.1:53
+and
+.BR [::1]:53 .
+.TP
+.BI \-allow " cidr"
+Client network allowed to query. May be given more than once. Giving it
+replaces the default list (loopback, 10.0.0.0/8, 172.16.0.0/12,
+192.168.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10). Never allow
+0.0.0.0/0 on a public address.
+.TP
+.BI \-cache " n"
+Maximum number of cached record sets. Default: 200000.
+.TP
+.B \-4
+Query upstream servers over IPv4 only.
+.TP
+.BI \-root " addr"
+Use this root server address instead of the built-in list. For labs and
+testing.
+.TP
+.BI \-port " n"
+Upstream server port. For labs and testing.
+.TP
+.B \-version
+Print the version and exit.
+.SH SIGNALS
+.TP
+.B SIGUSR1
+Log query, cache-hit, upstream and failure counters.
+.SH SECURITY
+Each upstream query uses a random source port, random ID and random letter
+case, and replies must match all three. Records are accepted only from
+servers inside their own zone, glue is never served to clients, and the
+work done per client query is capped.
+.SH LIMITATIONS
+No DNSSEC validation, so answers are not cryptographically verified. No DNS
+over TLS, HTTPS or QUIC, forwarding, local zones, blocklists, QNAME
+minimisation or per-client rate limiting.
+.SH EXAMPLES
+Serve a private network:
+.PP
+.RS
+.nf
+peyk \-listen 10.0.0.53:53 \-allow 10.0.0.0/8
+.fi
+.RE
+.SH SEE ALSO
+.BR ferman (8),
+.BR zamantp (8)
+.PP
+https://github.com/mhmtkcn/peyk\-dns
+.SH LICENSE
+BSD 3-Clause.
