@@ -1,6 +1,6 @@
 pkgbase = peyk-bin
 	pkgdesc = Small recursive-only DNS resolver
-	pkgver = 0.4.1
+	pkgver = 0.5.0
 	pkgrel = 1
 	url = https://github.com/mhmtkcn/peyk-dns
 	arch = x86_64
@@ -9,9 +9,9 @@ pkgbase = peyk-bin
 	provides = peyk
 	conflicts = peyk
 	backup = etc/peyk/peyk.conf
-	source_x86_64 = peyk-bin-0.4.1-x86_64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.4.1/peyk_0.4.1_linux_amd64.tar.gz
-	sha256sums_x86_64 = 7d098e78a4512234cbce417ad08e78a62d5d94ebb37ff6a72d8d8ce93eb814d0
-	source_aarch64 = peyk-bin-0.4.1-aarch64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.4.1/peyk_0.4.1_linux_arm64.tar.gz
-	sha256sums_aarch64 = b1128a50c425c092b61577f9f3c33ae1ffa325e19ef5f5e8be58b63b54107a2f
+	source_x86_64 = peyk-bin-0.5.0-x86_64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.5.0/peyk_0.5.0_linux_amd64.tar.gz
+	sha256sums_x86_64 = 05471f56dd739a3e32b6050ec2f9f15ce0da5b564d8115f9a65d0b03fed79ed3
+	source_aarch64 = peyk-bin-0.5.0-aarch64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.5.0/peyk_0.5.0_linux_arm64.tar.gz
+	sha256sums_aarch64 = 5ebb7682c9870ba00bae26dbd687794ba6c53d53ea58769946b802195b5967c2
 
 pkgname = peyk-bin
