@@ -72,6 +72,18 @@ lookup carries on and refreshes the cache. Default: 24h. 0 turns it off.
 Refresh a cached answer in the background when it is asked for with less
 than 10% of its TTL left. Default: true.
 .TP
+.BR \-qname\-minimisation =\fIbool\fR
+QNAME minimisation (RFC 9156): tell each name server only as much of the
+name as it needs, and the record type only to the zone that holds the
+answer. Servers that answer the shortened question badly get the full one.
+Default: true.
+.TP
+.BI \-cookie\-secret " file"
+128-bit secret for the server cookies Peyk gives its clients (RFC 7873,
+RFC 9018), as 32 hex digits. Resolvers that share it accept each other's
+cookies. When it changes on SIGHUP the old one stays valid. Default: a
+random secret, replaced daily.
+.TP
 .BI \-config " file"
 Read flags from this file, one per line, without the leading dash
 (\fBallow 10.0.0.0/8\fR). Lines starting with # are comments. Flags on the
@@ -109,16 +121,16 @@ stay.
 Flush the cache.
 .TP
 .B SIGUSR1
-Log query, cache-hit, upstream, failure, stale-answer and prefetch counters.
+Log query, cache-hit, upstream, failure, stale-answer, prefetch, QNAME
+minimisation fallback and BADCOOKIE counters.
 .SH SECURITY
-Each upstream query uses a random source port, random ID and random letter
-case, and replies must match all three. Records are accepted only from
+Each upstream query uses a random source port, random ID, random letter
+case and a DNS cookie, and replies must match all of them. Records are accepted only from
 servers inside their own zone, glue is never served to clients, and the
 work done per client query is capped.
 .SH LIMITATIONS
 No DNSSEC validation, so answers are not cryptographically verified. No DNS
-over TLS, HTTPS or QUIC, forwarding, local zones, blocklists, QNAME
-minimisation or per-client rate limiting.
+over QUIC, local zones, blocklists or per-client rate limiting.
 .SH EXAMPLES
 Serve a private network:
 .PP

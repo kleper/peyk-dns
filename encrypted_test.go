@@ -58,7 +58,7 @@ func testResolver() *resolver {
 
 // query for localhost A, which Peyk answers itself.
 func localhostQuery() []byte {
-	q, _, _ := buildQuery(mustName("localhost"), typeA, false)
+	q, _, _ := buildQuery(mustName("localhost"), typeA, false, nil, false)
 	binary.BigEndian.PutUint16(q, 0)
 	q[2] |= 0x01
 	return q

@@ -1,7 +1,7 @@
 # Peyk DNS
 
 A small recursive-only DNS resolver for Linux. One static binary (about
-2.5 MB), one source file, no dependencies outside the Go standard library.
+2.5 MB), no dependencies outside the Go standard library.
 It starts at the root servers and follows the delegations itself, caches
 what it learns, and answers only the clients you allow. It holds no zones
 of its own and forwards to nobody.
@@ -33,6 +33,15 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
   servers (`-forward corp.example=10.0.0.53`) for split DNS
 - **Prefetch:** a popular answer asked for in the last 10% of its TTL is
   refreshed in the background, so nobody waits when it expires
+- **QNAME minimisation** (RFC 9156): each server hears only as much of the
+  name as it needs. The root servers learn you asked about something in
+  `com`, the `com` servers learn `example.com`, and only `example.com`'s
+  own servers see `www.example.com` and the record type. Servers that
+  mishandle the short question get the full one instead
+- **DNS cookies** (RFC 7873) in both directions: upstream queries carry a
+  client cookie and replies with the wrong one are dropped as forgeries;
+  clients get RFC 9018 server cookies, which every Peyk sharing a
+  `-cookie-secret` accepts (anycast)
 - Picks the fastest name server it knows and backs off from dead or lame ones
 - UDP and TCP for clients, EDNS0, client letter case preserved
 - Answers `localhost` itself and never sends private reverse zones,
@@ -49,7 +58,10 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
   so it cannot be used for reflection attacks.
 - **Hard to forge answers to.** Every upstream query uses a random source
   port, a random ID and random letter case in the name (0x20), and the reply
-  must match all three and come from the address that was asked.
+  must match all three and come from the address that was asked. Servers
+  that support DNS cookies must also echo Peyk's client cookie.
+- **Discreet.** QNAME minimisation keeps the full name you looked up away
+  from the root and top-level-domain servers.
 - **Strict about what it believes.** A server is trusted only for names
   inside the zone it was asked about. Records for anything else in a reply
   are discarded. Glue addresses are used to reach name servers and are never
@@ -67,7 +79,6 @@ Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritat
   the resolver and the authoritative servers can still forge answers.
 - DNS over QUIC
 - Local zones (answers written into Peyk itself) and blocklists
-- QNAME minimisation
 - Per-client rate limiting
 
 If you need those, use Unbound or Knot Resolver.
@@ -76,7 +87,7 @@ If you need those, use Unbound or Knot Resolver.
 
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o peyk .
 
-Needs Go 1.22 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
+Needs Go 1.25 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
 
 ## Install
 
@@ -187,6 +198,9 @@ GitHub Actions run that built it:
     -forward ZONE=ADDR[,ADDR]   resolve ZONE at these servers (repeatable)
     -stale DUR     serve expired answers for up to this long when lookups fail (default 24h, 0 = off)
     -prefetch=false   don't refresh popular answers before they expire
+    -qname-minimisation=false   send the full name to every server
+    -cookie-secret FILE   DNS cookie secret (32 hex digits), shared by a fleet;
+                   default random, changed daily
     -config FILE   file of flags, one per line; reread on SIGHUP
     -version       print the version and exit
 
@@ -196,10 +210,14 @@ public address: that makes an open resolver.
 ## Test
 
 `tests/lab.sh` builds a private DNS tree on loopback out of Ferman DNS
-instances (a root, `com`, `net` and leaf zones) plus two hostile servers,
-one that stuffs replies with out-of-zone records and one that answers with
-the wrong letter case. `tests/smoke.py` then runs the functional, poisoning
-and fuzz checks against Peyk. Both need `dnspython`.
+instances (a root, `com`, `net` and leaf zones) plus scripted servers: one
+that stuffs replies with out-of-zone records, one that answers with the
+wrong letter case, one that logs every question it gets and does DNS
+cookies (including BADCOOKIE and a forged reply), and one that wrongly
+answers NXDOMAIN for empty non-terminals. `tests/smoke.py` then runs the
+functional, poisoning, privacy and fuzz checks against Peyk. Both need
+`dnspython`. `go test` checks the cookie code against the RFC 9018 test
+vectors.
 
     tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py /tmp/peyk-lab
 

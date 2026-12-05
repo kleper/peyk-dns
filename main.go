@@ -159,9 +159,16 @@ type msg struct {
 	edns          bool
 	ednsSize      int
 	ednsVer       byte
+	ednsExt       byte   // upper bits of the response code
+	do            bool   // DNSSEC OK
+	cookie        []byte // COOKIE option, if one was sent
+	hasCookie     bool
 }
 
 func (m *msg) rcode() int { return int(m.flags & 0xF) }
+
+// fullRcode includes the EDNS extended bits (BADVERS, BADCOOKIE).
+func (m *msg) fullRcode() int { return int(m.ednsExt)<<4 | m.rcode() }
 
 var errWire = errors.New("malformed message")
 
@@ -282,8 +289,19 @@ func parseMsg(b []byte) (*msg, error) {
 				return nil, errWire
 			}
 			if r.typ == typeOPT {
-				if sec == 2 {
+				if sec == 2 && !m.edns {
 					m.edns, m.ednsSize, m.ednsVer = true, int(r.class), byte(r.ttl>>16)
+					m.ednsExt, m.do = byte(r.ttl>>24), r.ttl&0x8000 != 0
+					for o := off + 10; o+4 <= end; {
+						code, l := binary.BigEndian.Uint16(b[o:]), int(binary.BigEndian.Uint16(b[o+2:]))
+						if o+4+l > end {
+							break
+						}
+						if code == optCookie && !m.hasCookie {
+							m.cookie, m.hasCookie = append([]byte{}, b[o+4:o+4+l]...), true
+						}
+						o += 4 + l
+					}
 				}
 				off = end
 				continue
@@ -448,6 +466,7 @@ func (c *cache) del(n name, t uint16) {
 type srvStat struct {
 	rtt       time.Duration
 	failUntil time.Time
+	cookie    []byte // the server cookie this server last gave us
 }
 
 type resolver struct {
@@ -470,7 +489,9 @@ type resolver struct {
 
 	nQueries, nHits, nUpstream, nFail atomic.Uint64
 	nStale, nPrefetch                 atomic.Uint64
+	nMinFallback, nBadCookie          atomic.Uint64
 	prefetch                          bool
+	qmin                              bool // QNAME minimisation (RFC 9156)
 }
 
 type call struct {
@@ -562,8 +583,9 @@ func (r *resolver) usable(a netip.Addr) bool {
 }
 
 // buildQuery makes an upstream query with a random ID and random letter case
-// in the name (0x20), both of which the reply must echo exactly.
-func buildQuery(qname name, qtype uint16, edns bool) (q []byte, id uint16, qraw []byte) {
+// in the name (0x20), both of which the reply must echo exactly. opts are
+// EDNS options (the DNS cookie); do sets the DNSSEC OK bit.
+func buildQuery(qname name, qtype uint16, edns bool, opts []byte, do bool) (q []byte, id uint16, qraw []byte) {
 	var rnd [34]byte
 	crand.Read(rnd[:])
 	id = binary.BigEndian.Uint16(rnd[:])
@@ -590,7 +612,12 @@ func buildQuery(qname name, qtype uint16, edns bool) (q []byte, id uint16, qraw 
 	qraw = q[12 : 12+len(qname)]
 	if edns {
 		q[11] = 1
-		q = append(q, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, 0, 0, 0, 0, 0, 0)
+		var flags byte
+		if do {
+			flags = 0x80
+		}
+		q = append(q, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, 0, 0, flags, 0, byte(len(opts)>>8), byte(len(opts)))
+		q = append(q, opts...)
 	}
 	return q, id, qraw
 }
@@ -619,10 +646,52 @@ var bufPool = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
 
 func (r *resolver) exchange(rc *reqCtx, a netip.Addr, qname name, qtype uint16) (*msg, error) {
 	m, err := r.exchangeOnce(rc, a, qname, qtype, true)
+	if err == nil && m.fullRcode() == rcBadCookie {
+		// The server wants its own cookie back, which it has just sent.
+		r.nBadCookie.Add(1)
+		m, err = r.exchangeOnce(rc, a, qname, qtype, true)
+	}
 	if err == nil && m.rcode() == rcFormErr {
 		m, err = r.exchangeOnce(rc, a, qname, qtype, false)
 	}
 	return m, err
+}
+
+// cookieOpt is the COOKIE option for a query to a: our client cookie for
+// that server, plus the server cookie it gave us last time.
+func (r *resolver) cookieOpt(a netip.Addr) (opt, cc []byte) {
+	cc = clientCookie(a)
+	r.statMu.Lock()
+	var sc []byte
+	if s := r.stat[a]; s != nil {
+		sc = s.cookie
+	}
+	r.statMu.Unlock()
+	opt = binary.BigEndian.AppendUint16(nil, optCookie)
+	opt = binary.BigEndian.AppendUint16(opt, uint16(8+len(sc)))
+	return append(append(opt, cc...), sc...), cc
+}
+
+// checkCookie drops a reply that carries a client cookie other than ours
+// (a forgery, RFC 7873 5.3) and remembers the server cookie of a good one.
+func (r *resolver) checkCookie(m *msg, a netip.Addr, cc []byte) bool {
+	if !m.hasCookie {
+		return true // the server does not do cookies
+	}
+	if !sameClientCookie(m.cookie, cc) {
+		return false
+	}
+	if sc := m.cookie[8:]; len(sc) >= 8 && len(sc) <= 32 {
+		r.statMu.Lock()
+		s := r.stat[a]
+		if s == nil {
+			s = &srvStat{}
+			r.stat[a] = s
+		}
+		s.cookie = append([]byte{}, sc...)
+		r.statMu.Unlock()
+	}
+	return true
 }
 
 func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint16, edns bool) (*msg, error) {
@@ -636,7 +705,11 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 	if !fwd {
 		port = r.port
 	}
-	q, id, qraw := buildQuery(qname, qtype, edns)
+	var opt, cc []byte
+	if edns {
+		opt, cc = r.cookieOpt(a)
+	}
+	q, id, qraw := buildQuery(qname, qtype, edns, opt, false)
 	if fwd {
 		q[2] |= 0x01 // RD: lets a recursive server behind a forward zone recurse
 	}
@@ -665,7 +738,9 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 			r.record(a, 0, false)
 			return nil, err
 		}
-		m = accept((*bp)[:n], id, qraw, qtype)
+		if m = accept((*bp)[:n], id, qraw, qtype); m != nil && !r.checkCookie(m, a, cc) {
+			m = nil // wrong client cookie: not the reply to our query
+		}
 	}
 	r.record(a, time.Since(start), true)
 	if m.flags&0x0200 == 0 {
@@ -695,7 +770,7 @@ func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint
 	if _, err = io.ReadFull(tc, body); err != nil {
 		return nil, err
 	}
-	if m = accept(body, id, qraw, qtype); m == nil || m.flags&0x0200 != 0 {
+	if m = accept(body, id, qraw, qtype); m == nil || m.flags&0x0200 != 0 || !r.checkCookie(m, a, cc) {
 		return nil, errWire
 	}
 	return m, nil
@@ -943,9 +1018,56 @@ func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, r
 	return kNegative, nil, "", neg, ""
 }
 
+func labelCount(n name) int {
+	c := 0
+	for ; len(n) > 1; n = n[1+int(n[0]):] {
+		c++
+	}
+	return c
+}
+
+// ancestor returns the ancestor of n (or n itself) with k labels.
+func ancestor(n name, k int) name {
+	for c := labelCount(n); c > k; c-- {
+		n = n.parent()
+	}
+	return n
+}
+
+// QNAME minimisation limits (RFC 9156 2.3): at most this many minimised
+// queries per lookup, the first few adding one label at a time.
+const (
+	maxMinimise    = 10
+	minimiseOneLab = 4
+)
+
+// minimisedName is the next name to ask about below known on the way to
+// qname, or qname itself when it is time to send the full question.
+func minimisedName(qname, known name, count int) name {
+	total, have := labelCount(qname), labelCount(known)
+	if total-have <= 1 || count >= maxMinimise {
+		return qname
+	}
+	add := 1
+	if count >= minimiseOneLab {
+		left := maxMinimise - count
+		add = max(1, (total-have+left-1)/left)
+	}
+	if have+add >= total {
+		return qname
+	}
+	return ancestor(qname, have+add)
+}
+
 // iterate walks down from the closest known zone cut until some server
 // answers for qname. next is set when the answer ended in a CNAME that still
 // has to be followed.
+//
+// With QNAME minimisation each server is only told as much of the name as
+// it needs: the root hears "com", the com servers "example.com", and the
+// full name and type go only to the zone that holds the answer. A server
+// that answers a shortened question badly (NXDOMAIN for an empty
+// non-terminal, an error, a CNAME) gets the full question instead.
 func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs []rr, next name, neg *entry, ok bool) {
 	start := qname
 	if qtype == typeDS && qname != root {
@@ -953,22 +1075,59 @@ func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs
 	}
 	zone := r.closestCut(start)
 	// A forward zone takes over from the public tree at its own cut.
-	if f := r.forwardFor(start); f != nil && len(f.zone) > len(zone) {
-		zone = f.zone
+	fwd := r.forwardFor(start)
+	if fwd != nil && len(fwd.zone) > len(zone) {
+		zone = fwd.zone
 	}
+	minimise := r.qmin && fwd == nil
+	known, mcount := zone, 0
 steps:
 	for step := 0; step < maxReferrals; step++ {
+		ask, atype := qname, qtype
+		for minimise {
+			if ask = minimisedName(qname, known, mcount); ask == qname {
+				break
+			}
+			// Already known to exist from an earlier lookup: no need to ask.
+			if e, ok := r.cache.get(ask, typeA); ok && (!e.neg || e.rcode == rcNoError) {
+				known = ask
+				continue
+			}
+			atype = typeA
+			mcount++
+			break
+		}
 		addrs := r.serverAddrs(rc, zone, depth)
 		for i, a := range addrs {
 			if i >= maxTries {
 				break
 			}
-			m, err := r.exchange(rc, a, qname, qtype)
+			m, err := r.exchange(rc, a, ask, atype)
 			if errors.Is(err, errGiveUp) {
 				return nil, "", nil, false
 			}
 			if err != nil {
 				continue
+			}
+			if ask != qname {
+				// A minimised question. Only a referral or a plain answer
+				// (data or NODATA: the name exists) moves us on; anything
+				// else means this server needs the full question.
+				var kind int
+				var nx, child name
+				if m.rcode() == rcNoError {
+					kind, _, nx, _, child = r.classify(m, zone, ask, atype)
+				}
+				switch {
+				case kind == kReferral:
+					zone, known = child, child
+				case (kind == kAnswer && nx == "") || kind == kNegative:
+					known = ask
+				default:
+					r.nMinFallback.Add(1)
+					minimise = false
+				}
+				continue steps
 			}
 			kind, got, nx, ng, child := r.classify(m, zone, qname, qtype)
 			switch kind {
@@ -977,7 +1136,7 @@ steps:
 			case kNegative:
 				return nil, "", ng, true
 			case kReferral:
-				zone = child
+				zone, known = child, child
 				continue steps
 			}
 			r.record(a, 0, false) // lame
@@ -1198,7 +1357,8 @@ func errReply(req []byte, rcode int) []byte {
 }
 
 // handle turns one client request into one response. nil means drop.
-func (r *resolver) handle(req []byte, udp bool) (resp []byte) {
+// client is the address the query came from, for DNS cookies.
+func (r *resolver) handle(req []byte, udp bool, client netip.Addr) (resp []byte) {
 	if len(req) < 12 {
 		return nil
 	}
@@ -1220,6 +1380,31 @@ func (r *resolver) handle(req []byte, udp bool) (resp []byte) {
 		return errReply(req, rcFormErr)
 	}
 	r.nQueries.Add(1)
+	// DNS cookies (RFC 7873): a client cookie gets a server cookie back. A
+	// server cookie that is not ours, or too old, gets BADCOOKIE over UDP
+	// with a fresh one, so the client can retry with it.
+	var cookieOut []byte
+	badCookie := false
+	if m.hasCookie {
+		cc, sc, err := splitCookie(m.cookie)
+		if err != nil {
+			return errReply(req, rcFormErr)
+		}
+		now := time.Now()
+		ok, fresh := false, false
+		if len(sc) > 0 {
+			ok, fresh = checkServerCookie(cc, sc, client, now)
+		}
+		switch {
+		case ok && fresh:
+			cookieOut = m.cookie
+		case len(sc) > 0 && !ok && udp:
+			badCookie = true
+			fallthrough
+		default:
+			cookieOut = append(append([]byte{}, cc...), newServerCookie(cc, client, now)...)
+		}
+	}
 	limit := 512
 	if m.edns {
 		limit = min(max(m.ednsSize, 512), maxUDPPayload)
@@ -1233,6 +1418,8 @@ func (r *resolver) handle(req []byte, udp bool) (resp []byte) {
 	switch {
 	case m.edns && m.ednsVer != 0:
 		res.rcode = rcBadVers
+	case badCookie:
+		res.rcode = rcBadCookie
 	case m.qclass != 1 || flags&0x0100 == 0 || m.qtype == 0 || m.qtype == typeOPT || (m.qtype >= 249 && m.qtype <= 254):
 		res.rcode = rcRefused // not class IN, recursion not requested, or a meta type
 	case m.qtype == typeANY:
@@ -1259,7 +1446,14 @@ func (r *resolver) handle(req []byte, udp bool) (resp []byte) {
 		}
 		nar := 0
 		if m.edns {
-			p.buf = append(p.buf, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, byte(res.rcode>>4), 0, 0, 0, 0, 0)
+			var opts []byte
+			if cookieOut != nil {
+				opts = binary.BigEndian.AppendUint16(opts, optCookie)
+				opts = binary.BigEndian.AppendUint16(opts, uint16(len(cookieOut)))
+				opts = append(opts, cookieOut...)
+			}
+			p.buf = append(p.buf, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, byte(res.rcode>>4), 0, 0, 0, byte(len(opts)>>8), byte(len(opts)))
+			p.buf = append(p.buf, opts...)
 			nar = 1
 		}
 		f := 0x8080 | flags&0x0100 | uint16(res.rcode&0xF) // QR, RA, RD as asked
@@ -1318,7 +1512,7 @@ func (r *resolver) serveUDP(c *net.UDPConn) {
 		select {
 		case slots <- struct{}{}:
 			go func() {
-				if resp := r.handle((*bp)[:n], true); resp != nil {
+				if resp := r.handle((*bp)[:n], true, from.Addr()); resp != nil {
 					c.WriteToUDPAddrPort(resp, from)
 				}
 				bufPool.Put(bp)
@@ -1361,7 +1555,7 @@ func (r *resolver) serveTCP(l net.Listener) {
 					if _, err := io.ReadFull(c, req); err != nil {
 						return
 					}
-					resp := r.handle(req, false)
+					resp := r.handle(req, false, ap.Addr())
 					if resp == nil {
 						return
 					}
@@ -1445,6 +1639,8 @@ type settings struct {
 	dot, doh               listFlag
 	tlsCert, tlsKey        string
 	pqOnly                 bool
+	qmin                   bool
+	cookieSecret           string
 	size                   int
 	only4, prefetch        bool
 	stale                  time.Duration
@@ -1505,6 +1701,8 @@ func parseArgs(args []string) (*settings, error) {
 	fs.StringVar(&st.tlsCert, "tls-cert", "", "certificate chain (PEM) for DNS over TLS and HTTPS; reread on SIGHUP")
 	fs.StringVar(&st.tlsKey, "tls-key", "", "private key (PEM) for the certificate")
 	fs.BoolVar(&st.pqOnly, "pq-only", false, "refuse TLS clients that cannot use the post-quantum X25519MLKEM768 key exchange")
+	fs.BoolVar(&st.qmin, "qname-minimisation", true, "tell each server only as much of the name as it needs (RFC 9156)")
+	fs.StringVar(&st.cookieSecret, "cookie-secret", "", "file with the 128-bit DNS cookie secret as 32 hex digits; servers sharing it accept each other's cookies (default: random, changed daily); reread on SIGHUP")
 	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
 	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -1571,6 +1769,13 @@ func (r *resolver) reload(old *settings) *settings {
 		return old
 	}
 	clients.Store(&allow)
+	if st.cookieSecret != "" {
+		if cs, err := loadCookieSecret(st.cookieSecret); err != nil {
+			log.Printf("reload: keeping the old cookie secret: %v", err)
+		} else {
+			installSecret(cs)
+		}
+	}
 	if st.tlsCert != "" && certificate.Load() != nil {
 		if err := loadCertificate(st.tlsCert, st.tlsKey); err != nil {
 			log.Printf("reload: keeping the old TLS certificate: %v", err)
@@ -1582,8 +1787,8 @@ func (r *resolver) reload(old *settings) *settings {
 	r.deleg.setMax(st.size / 4)
 	r.glue.setMax(st.size / 4)
 	r.fail.setMax(st.size / 4)
-	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward, st.dot, st.doh, st.pqOnly) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward, old.dot, old.doh, old.pqOnly) {
-		log.Printf("reload: -listen, -root, -forward, -dot, -doh, -pq-only, -4 and -port only change on restart")
+	if fmt.Sprint(st.listen, st.roots, st.only4, st.port, st.forward, st.dot, st.doh, st.pqOnly, st.qmin) != fmt.Sprint(old.listen, old.roots, old.only4, old.port, old.forward, old.dot, old.doh, old.pqOnly, old.qmin) {
+		log.Printf("reload: -listen, -root, -forward, -dot, -doh, -pq-only, -qname-minimisation, -4 and -port only change on restart")
 	}
 	log.Printf("reloaded: %d client networks allowed, cache size %d; cache kept", len(allow), st.size)
 	return st
@@ -1609,8 +1814,8 @@ func main() {
 	}
 
 	r := &resolver{cache: newCache(st.size), deleg: newCache(st.size / 4), glue: newCache(st.size / 4), fail: newCache(st.size / 4),
-		prefetch: st.prefetch,
-		stat:     map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
+		prefetch: st.prefetch, qmin: st.qmin,
+		stat: map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
 	r.cache.stale = int64(st.stale / time.Second)
 	r.fwdTo = map[netip.Addr]uint16{}
 	for _, spec := range st.forward {
@@ -1660,6 +1865,16 @@ func main() {
 		log.Fatal(err)
 	}
 	clients.Store(&allow)
+	cs, err := loadCookieSecret(st.cookieSecret)
+	if err != nil {
+		log.Fatal(err)
+	}
+	installSecret(cs)
+	go func() {
+		for now := range time.Tick(time.Hour) {
+			rotateRandomSecret(now)
+		}
+	}()
 
 	defaults := len(listen) == 0
 	if defaults {
@@ -1723,7 +1938,7 @@ func main() {
 	if bound == 0 {
 		log.Fatal("could not listen on any address")
 	}
-	log.Printf("resolving from %d root addresses, IPv6 upstream: %v, %d client networks allowed", len(r.roots), r.use6, len(allow))
+	log.Printf("resolving from %d root addresses, IPv6 upstream: %v, QNAME minimisation: %v, %d client networks allowed", len(r.roots), r.use6, r.qmin, len(allow))
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGHUP, syscall.SIGUSR1, syscall.SIGUSR2, syscall.SIGINT, syscall.SIGTERM)
@@ -1738,8 +1953,9 @@ func main() {
 			r.cache.mu.RLock()
 			n := len(r.cache.m)
 			r.cache.mu.RUnlock()
-			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d, encrypted sessions %d post-quantum / %d classical",
-				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n, pqConns.Load(), classicConns.Load())
+			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d, minimisation fallbacks %d, upstream BADCOOKIE retries %d, encrypted sessions %d post-quantum / %d classical",
+				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n,
+				r.nMinFallback.Load(), r.nBadCookie.Load(), pqConns.Load(), classicConns.Load())
 		default:
 			log.Printf("%v, exiting", s)
 			return

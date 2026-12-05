@@ -169,7 +169,8 @@ func (r *resolver) dohHandler(w http.ResponseWriter, req *http.Request) {
 	}
 	// RFC 8484 asks clients to send ID 0 so answers cache well; keep
 	// whatever they sent.
-	resp := r.handle(msg, false)
+	ap, _ := netip.ParseAddrPort(req.RemoteAddr)
+	resp := r.handle(msg, false, ap.Addr())
 	if resp == nil {
 		http.Error(w, "not a DNS query", http.StatusBadRequest)
 		return

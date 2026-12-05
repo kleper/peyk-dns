@@ -4,6 +4,18 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-05
+
+### Added
+- QNAME minimisation (RFC 9156, relaxed): the root and TLD servers no longer see the full name being looked up. Names are revealed one label at a time (larger steps after four, at most ten minimised questions), the record type only to the zone that answers. A server that answers the shortened question with NXDOMAIN, an error or a CNAME gets the full question; names already known to exist are not asked again. `-qname-minimisation=false` turns it off (#7)
+- DNS cookies (RFC 7873) towards authoritative servers: a client cookie per server, the server cookie sent back, BADCOOKIE answered with one retry, and replies with the wrong client cookie dropped as forgeries (#7)
+- DNS cookies for Peyk's clients, with RFC 9018 interoperable server cookies (SipHash-2-4): BADCOOKIE over UDP for a cookie that is not ours or is over an hour old, FORMERR for a malformed one. `-cookie-secret` shares the secret across a fleet; a secret changed on reload leaves the old one valid
+- SIGUSR1 counts minimisation fallbacks and BADCOOKIE retries
+- Lab servers that log questions, play cookie games and mishandle empty non-terminals
+
+### Fixed
+- The man page no longer lists DNS over TLS and HTTPS and forwarding as missing
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
@@ -56,6 +68,7 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.6.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.6.0
 [0.5.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.5.0
 [0.4.1]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.1
 [0.4.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.4.0

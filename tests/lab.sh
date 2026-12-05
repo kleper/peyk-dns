@@ -32,6 +32,10 @@ evil NS ns.evil
 ns.evil A 127.0.0.7
 nocase NS ns.nocase
 ns.nocase A 127.0.0.8
+spy NS ns.spy
+ns.spy A 127.0.0.11
+nxent NS ns.nxent
+ns.nxent A 127.0.0.12
 Z
 cat > "$T/net/net.zone" <<Z
 \$TTL 3600
@@ -93,7 +97,7 @@ cat > "$T/corp/10.in-addr.arpa.zone" <<Z
 Z
 : > "$T/pids"
 n=2; for d in root com net ex prov; do
-  "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" -rrl 0 > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"
+  "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" -rrl 0 > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"; echo $! > "$T/$d.pid"
   [ $d = net ] && n=5 || n=$((n+1))
 done
 "$FERMAN" -listen 127.0.0.10:5301 -zones "$T/corp" -rrl 0 > "$T/corp.log" 2>&1 & echo $! >> "$T/pids"

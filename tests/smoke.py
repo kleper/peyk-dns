@@ -77,6 +77,59 @@ r=q('1.1.168.192.in-addr.arpa','PTR'); ok('other private reverse zones still ans
 r=q('web.corp.internal','A'); ok('CNAME from a forward zone into the public tree is followed', a(r)==['192.0.2.10'])
 r=q('nope.corp.internal','A'); ok('NXDOMAIN inside a forward zone', r.rcode()==R.NXDOMAIN)
 
+# QNAME minimisation (RFC 9156) and DNS cookies (RFC 7873), watched from
+# spy.com's server, which logs every question it gets
+LAB=sys.argv[1] if len(sys.argv)>1 else None
+if LAB:
+    import signal as _sig
+    def spylog(tag='SPY'): return [l.split()[1:] for l in open(LAB+'/bad.log') if l.startswith(tag+' ')]
+    def pstats():
+        os.kill(int(open(LAB+'/peyk.pid').read()), _sig.SIGUSR1); time.sleep(0.3)
+        line=open(LAB+'/peyk.log').read().rsplit('queries ',1)[1].split('\n')[0].split(', encrypted')[0]
+        return {' '.join(x.split()[:-1]): int(x.split()[-1]) for x in ('queries '+line).split(', ')}
+    n0=len(spylog())
+    r=q('a.b.c.spy.com','A'); seen=[(x[0],x[1]) for x in spylog()[n0:]]
+    ok('QNAME minimisation: answer found (%s)' % seen, a(r)==['192.0.2.111'])
+    ok('the zone server was asked one label at a time, the full name only at the end',
+       seen==[('c.spy.com.','A'),('b.c.spy.com.','A'),('a.b.c.spy.com.','A')])
+    n0=len(spylog()); r=q('a.b.c.spy.com','TXT'); seen=[(x[0],x[1]) for x in spylog()[n0:]]
+    ok('names already known to exist are not asked again (%s)' % seen, seen==[('a.b.c.spy.com.','TXT')] and r.rcode()==R.NOERROR)
+    f0=pstats().get('minimisation fallbacks',0); n0=len(spylog('NXENT'))
+    r=q('x.y.nxent.com','A'); seen=[(x[0],x[1]) for x in spylog('NXENT')[n0:]]
+    ok('server that says NXDOMAIN for an empty non-terminal: full name asked instead (%s)' % seen,
+       a(r)==['192.0.2.123'] and seen==[('y.nxent.com.','A'),('x.y.nxent.com.','A')])
+    ok('the fallback is counted', pstats().get('minimisation fallbacks',0)==f0+1)
+    r=q('x.y.nxent.com','A'); ok('and the bogus NXDOMAIN was not cached', a(r)==['192.0.2.123'])
+    lines=spylog(); ccs={x[2] for x in lines}
+    ok('upstream queries carry one client cookie per server (%s)' % ccs, len(ccs)==1 and len(ccs.pop())==16)
+    ok('the server cookie spy.com gave is sent back', any(x[3]==b'spycooky'.hex() for x in lines[1:]))
+    b0=pstats().get('upstream BADCOOKIE retries',0); n0=len(spylog())
+    r=q('bc.spy.com','A'); seen=[x[3] for x in spylog()[n0:]]
+    ok('BADCOOKIE from upstream: retried with the new server cookie', a(r)==['192.0.2.112'] and seen==[b'spycooky'.hex(), b'newcooky'.hex()])
+    ok('the retry is counted', pstats().get('upstream BADCOOKIE retries',0)==b0+1)
+    r=q('forged.spy.com','A',timeout=10)
+    ok('reply with somebody else\'s client cookie is dropped as a forgery', r.rcode()==R.SERVFAIL and not a(r))
+
+    # Peyk's own server cookies (RFC 7873, RFC 9018)
+    import dns.edns
+    def cq(opt, tcp=False):
+        m=dns.message.make_query('www.example.com','A',use_edns=0,options=[opt])
+        return (dns.query.tcp if tcp else dns.query.udp)(m,S,port=P,timeout=5)
+    def ck(r):
+        o=[x for x in r.options if x.otype==10]; return (o[0].client, o[0].server) if o else (None,None)
+    cc=os.urandom(8)
+    r=cq(dns.edns.CookieOption(cc,b'')); c1,s1=ck(r)
+    ok('client cookie only: answered, with a 16-byte RFC 9018 server cookie', a(r)==['192.0.2.10'] and c1==cc and len(s1)==16 and s1[0]==1)
+    r=cq(dns.edns.CookieOption(cc,s1)); c2,s2=ck(r)
+    ok('valid server cookie: answered, same cookie back', a(r)==['192.0.2.10'] and c2==cc and s2==s1)
+    bad=b'\x01\x00\x00\x00'+s1[4:8]+os.urandom(8)
+    r=cq(dns.edns.CookieOption(cc,bad)); c3,s3=ck(r)
+    ok('forged server cookie over UDP: BADCOOKIE with a fresh cookie', r.rcode()==dns.rcode.BADCOOKIE and not r.answer and c3==cc and len(s3)==16)
+    r=cq(dns.edns.CookieOption(cc,s3)); ok('retry with the fresh cookie: answered', a(r)==['192.0.2.10'])
+    r=cq(dns.edns.CookieOption(cc,bad),tcp=True); ok('forged server cookie over TCP: answered (TCP already proves the address)', a(r)==['192.0.2.10'])
+    r=cq(dns.edns.GenericOption(10,b'12345')); ok('malformed cookie: FORMERR', r.rcode()==R.FORMERR)
+    r=cq(dns.edns.CookieOption(os.urandom(8),s1)); ok('another client cookie with our server cookie: BADCOOKIE', r.rcode()==dns.rcode.BADCOOKIE)
+
 # encrypted DNS: DoT and DoH with a full recursive lookup behind them
 import ssl
 ctx=ssl.create_default_context(cafile=sys.argv[1]+'/tls.crt') if len(sys.argv)>1 else None
@@ -129,7 +182,7 @@ if T:
         line=log().rsplit('queries ',1)[1].split('\n')[0].split(', encrypted')[0]
         return {k: int(v) for v,k in [(x.split()[-1], ' '.join(x.split()[:-1])) for x in ('queries '+line).split(', ')]}
     r=q('short.sub.example.com','A'); ok('short-TTL record cached', a(r)==['192.0.2.97'])
-    subprocess.run(['pkill','-STOP','-f','127.0.0.6:5300'])
+    prov=int(open(T+'/prov.pid').read()); os.kill(prov, signal.SIGSTOP)  # the sub.example.com server
     time.sleep(3)
     t0=time.time(); r=q('short.sub.example.com','A',timeout=6); dt=time.time()-t0
     ok('authority frozen and record expired: stale answer instead of SERVFAIL, within 1.8s (%.1fs)' % dt, a(r)==['192.0.2.97'] and dt < 2.2)
@@ -137,7 +190,7 @@ if T:
     time.sleep(1)
     t0=time.time(); r=q('short.sub.example.com','A',timeout=6); dt=time.time()-t0
     ok('while the failure is remembered: stale answer at once (%.2fs)' % dt, a(r)==['192.0.2.97'] and dt < 0.5)
-    subprocess.run(['pkill','-CONT','-f','127.0.0.6:5300'])
+    os.kill(prov, signal.SIGCONT)
     time.sleep(6)
     r=q('short.sub.example.com','A')
     ok('authority back: fresh answer again', a(r)==['192.0.2.97'] and r.answer[0].ttl<=2)
