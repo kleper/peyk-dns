@@ -11,6 +11,12 @@ question, he ran the route and came back with the answer. Its sibling,
 [Ferman DNS](https://github.com/mhmtkcn/ferman-dns), is the authoritative
 server that issues the answers.
 
+## Post-quantum status
+
+**Post-quantum ready for client connections.** DNS over TLS and DNS over HTTPS use TLS 1.3 with the hybrid X25519 + ML-KEM-768 key exchange by default; `-pq-only` refuses clients without it.
+
+Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritative servers, are unencrypted (as with every resolver; there is no deployed standard for encrypting them). DNSSEC validation is not supported yet ([#6](https://github.com/mhmtkcn/peyk-dns/issues/6)). Certificate signatures are classical (ECDSA/RSA) until public CAs issue post-quantum ones. Release signatures and build provenance are not post-quantum yet (they use ECDSA through Sigstore); ML-DSA signing is planned.
+
 ## What it does
 
 - Full iterative resolution from built-in root hints, over IPv4 and IPv6

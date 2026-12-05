@@ -77,6 +77,10 @@ release:
     Peyk DNS {{ .Version }}. See [CHANGELOG.md](https://github.com/mhmtkcn/peyk-dns/blob/main/CHANGELOG.md) for what changed.
 
     Install on Debian or Ubuntu with `sudo apt install ./peyk_{{ .Version }}_amd64.deb`, or on Fedora, RHEL and similar with `sudo dnf install ./peyk-{{ .Version }}-1.x86_64.rpm`. Then read `man peyk`.
+  footer: |
+    **Post-quantum status: ready for client connections.** DNS over TLS and DNS over HTTPS use TLS 1.3 with the hybrid X25519 + ML-KEM-768 key exchange by default; `-pq-only` refuses clients without it.
+
+    Not post-quantum yet: Plain DNS on port 53, and Peyk's own queries to authoritative servers, are unencrypted (as with every resolver; there is no deployed standard for encrypting them). DNSSEC validation is not supported yet (#6). Certificate signatures are classical (ECDSA/RSA) until public CAs issue post-quantum ones. Release signatures and build provenance are not post-quantum yet (they use ECDSA through Sigstore); ML-DSA signing is planned.
 
 changelog:
   disable: true
