@@ -1,0 +1,16 @@
+pkgbase = peyk-bin
+	pkgdesc = Small recursive-only DNS resolver
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/mhmtkcn/peyk-dns
+	arch = x86_64
+	arch = aarch64
+	license = BSD-3-Clause
+	provides = peyk
+	conflicts = peyk
+	source_x86_64 = peyk-bin-0.1.0-x86_64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.1.0/peyk_0.1.0_linux_amd64.tar.gz
+	sha256sums_x86_64 = 2764863b74ddc91833e47feee5a1cbb708f57c5c469387be977be3c879b85219
+	source_aarch64 = peyk-bin-0.1.0-aarch64.tar.gz::https://github.com/mhmtkcn/peyk-dns/releases/download/v0.1.0/peyk_0.1.0_linux_arm64.tar.gz
+	sha256sums_aarch64 = b8c395bdab0a26f9bde90bfcdafb463e031a19a87f93fb2db73f994b01c7c044
+
+pkgname = peyk-bin

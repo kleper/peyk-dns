@@ -1,0 +1,24 @@
+# Maintainer: Mehmet Akcin <mhmtkcn at users dot noreply dot github dot com>
+pkgname=peyk-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Small recursive-only DNS resolver"
+arch=('x86_64' 'aarch64')
+url="https://github.com/mhmtkcn/peyk-dns"
+license=('BSD-3-Clause')
+provides=('peyk')
+conflicts=('peyk')
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_amd64.tar.gz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_arm64.tar.gz")
+sha256sums_x86_64=('2764863b74ddc91833e47feee5a1cbb708f57c5c469387be977be3c879b85219')
+sha256sums_aarch64=('b8c395bdab0a26f9bde90bfcdafb463e031a19a87f93fb2db73f994b01c7c044')
+
+package() {
+  install -Dm755 peyk "$pkgdir/usr/bin/peyk"
+  install -Dm644 man/peyk.8 "$pkgdir/usr/share/man/man8/peyk.8"
+  sed 's|/usr/local/bin/|/usr/bin/|g' peyk.service > peyk.service.packaged
+  install -Dm644 peyk.service.packaged "$pkgdir/usr/lib/systemd/system/peyk.service"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 CHANGELOG.md "$pkgdir/usr/share/doc/$pkgname/CHANGELOG.md"
+}
