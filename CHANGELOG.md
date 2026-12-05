@@ -4,6 +4,16 @@ All notable changes to Peyk DNS are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions
 follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-05
+
+### Added
+- Serve-stale (RFC 8767): when a lookup fails or takes over 1.8 seconds, the last good answer is given with TTL 30, for up to `-stale` (default 24h) after it expired (#3)
+- Prefetch: a cached answer asked for in the last 10% of its TTL is refreshed in the background (`-prefetch`, on by default) (#4)
+- Stale-answer and prefetch counters in the SIGUSR1 report
+
+### Changed
+- Recent failures are remembered apart from the cache, so a failure no longer replaces a good answer that could be served stale
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
@@ -25,5 +35,6 @@ First release.
 - Local answers for localhost; private reverse zones, .onion and .invalid never leave the host
 - `-version` flag, hardened systemd unit, man page, and .deb and .rpm packages
 
+[0.3.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.3.0
 [0.2.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.2.0
 [0.1.0]: https://github.com/mhmtkcn/peyk-dns/releases/tag/v0.1.0

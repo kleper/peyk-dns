@@ -17,6 +17,11 @@ server that issues the answers.
 - Follows CNAMEs across zones, resolves name servers that come without glue,
   falls back to TCP when a reply is truncated
 - Positive and negative caching (NXDOMAIN and NODATA) with TTL countdown
+- **Serve-stale** (RFC 8767): when an authority is down or slow, clients
+  get the last good answer (TTL 30) after at most 1.8 seconds instead of
+  SERVFAIL, for up to a day after it expired (`-stale`)
+- **Prefetch:** a popular answer asked for in the last 10% of its TTL is
+  refreshed in the background, so nobody waits when it expires
 - Picks the fastest name server it knows and backs off from dead or lame ones
 - UDP and TCP for clients, EDNS0, client letter case preserved
 - Answers `localhost` itself and never sends private reverse zones,
@@ -105,7 +110,7 @@ allow list only needs `systemctl reload peyk`).
 Every file in a release comes with SLSA build provenance, signed by the
 GitHub Actions run that built it:
 
-    gh attestation verify peyk_0.2.0_amd64.deb --owner mhmtkcn
+    gh attestation verify peyk_0.3.0_amd64.deb --owner mhmtkcn
 
 ## Flags
 
@@ -116,6 +121,8 @@ GitHub Actions run that built it:
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
+    -stale DUR     serve expired answers for up to this long when lookups fail (default 24h, 0 = off)
+    -prefetch=false   don't refresh popular answers before they expire
     -config FILE   file of flags, one per line; reread on SIGHUP
     -version       print the version and exit
 
