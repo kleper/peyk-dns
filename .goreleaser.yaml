@@ -50,6 +50,9 @@ nfpms:
     contents:
       - src: packaging/peyk.service
         dst: /usr/lib/systemd/system/peyk.service
+      - src: peyk.conf
+        dst: /etc/peyk/peyk.conf
+        type: config|noreplace
       - src: man/peyk.8
         dst: /usr/share/man/man8/peyk.8
       - src: LICENSE
@@ -63,9 +66,9 @@ nfpms:
       postremove: packaging/postremove.sh
 
 release:
-  # Releases are published from the GitHub web page; this replaces the
-  # empty notes there with the header below and attaches the files.
-  mode: replace
+  # Releases are published from the GitHub web page; this appends the
+  # install notes below to the notes written there and attaches the files.
+  mode: append
   github:
     owner: mhmtkcn
     name: peyk-dns

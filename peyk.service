@@ -6,7 +6,9 @@ Wants=network-online.target
 [Service]
 # Add -listen and -allow to serve other machines, for example:
 #   -listen 10.0.0.53:53 -allow 10.0.0.0/8
-ExecStart=/usr/local/bin/peyk
+ExecStart=/usr/local/bin/peyk -config /etc/peyk/peyk.conf
+# Rereads peyk.conf: new allow list and cache size, cache kept.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=1
 

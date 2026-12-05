@@ -1,4 +1,4 @@
-.TH PEYK 8 "2026-12-05" "Peyk DNS 0.1.0" "System Administration"
+.TH PEYK 8 "2026-12-05" "Peyk DNS 0.2.0" "System Administration"
 .SH NAME
 peyk \- small recursive-only DNS resolver
 .SH SYNOPSIS
@@ -33,6 +33,11 @@ replaces the default list (loopback, 10.0.0.0/8, 172.16.0.0/12,
 192.168.0.0/16, 100.64.0.0/10, fc00::/7, fe80::/10). Never allow
 0.0.0.0/0 on a public address.
 .TP
+.BI \-config " file"
+Read flags from this file, one per line, without the leading dash
+(\fBallow 10.0.0.0/8\fR). Lines starting with # are comments. Flags on the
+command line add to these. Reread on SIGHUP.
+.TP
 .BI \-cache " n"
 Maximum number of cached record sets. Default: 200000.
 .TP
@@ -49,6 +54,20 @@ Upstream server port. For labs and testing.
 .B \-version
 Print the version and exit.
 .SH SIGNALS
+.TP
+.B SIGHUP
+Reread the
+.B \-config
+file and the command line. A new allow list and cache size take effect at
+once and the cache is kept. Changes to listen addresses, root servers,
+.B \-4
+and
+.B \-port
+need a restart. A file with errors is refused and the running settings
+stay.
+.TP
+.B SIGUSR2
+Flush the cache.
 .TP
 .B SIGUSR1
 Log query, cache-hit, upstream and failure counters.

@@ -22,6 +22,9 @@ server that issues the answers.
 - Answers `localhost` itself and never sends private reverse zones,
   `.onion` or `.invalid` to the internet
 - `SIGUSR1` prints query, cache and failure counters to the log
+- `systemctl reload peyk` (SIGHUP) rereads `/etc/peyk/peyk.conf` and
+  applies a new allow list or cache size **without dropping the cache**;
+  `SIGUSR2` flushes the cache on purpose
 
 ## Security
 
@@ -84,13 +87,25 @@ as described below to serve a network.
 ### From source
 
     install -m 755 peyk /usr/local/bin/
+    install -D -m 644 peyk.conf /etc/peyk/peyk.conf
     cp peyk.service /etc/systemd/system/
     systemctl enable --now peyk
     dig @127.0.0.1 example.com
 
-To serve a network, edit the `ExecStart` line in the unit:
+To serve a network, edit `/etc/peyk/peyk.conf`:
 
-    ExecStart=/usr/local/bin/peyk -listen 10.0.0.53:53 -allow 10.0.0.0/8
+    listen 10.0.0.53:53
+    allow 10.0.0.0/8
+
+then `systemctl restart peyk` (a new listen address needs a restart; a new
+allow list only needs `systemctl reload peyk`).
+
+## Verify a download
+
+Every file in a release comes with SLSA build provenance, signed by the
+GitHub Actions run that built it:
+
+    gh attestation verify peyk_0.2.0_amd64.deb --owner mhmtkcn
 
 ## Flags
 
@@ -101,6 +116,7 @@ To serve a network, edit the `ExecStart` line in the unit:
     -4             query upstream servers over IPv4 only
     -root ADDR     use these root servers instead of the built-in list (labs)
     -port N        upstream port (labs)
+    -config FILE   file of flags, one per line; reread on SIGHUP
     -version       print the version and exit
 
 Giving `-allow` replaces the default list. Do not allow `0.0.0.0/0` on a
@@ -114,7 +130,7 @@ one that stuffs replies with out-of-zone records and one that answers with
 the wrong letter case. `tests/smoke.py` then runs the functional, poisoning
 and fuzz checks against Peyk. Both need `dnspython`.
 
-    tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py
+    tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py /tmp/peyk-lab
 
 ## License
 
