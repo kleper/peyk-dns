@@ -1,6 +1,6 @@
 # Maintainer: Mehmet Akcin <mhmtkcn at users dot noreply dot github dot com>
 pkgname=peyk-bin
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc="Small recursive-only DNS resolver"
 arch=('x86_64' 'aarch64')
@@ -11,8 +11,8 @@ conflicts=('peyk')
 backup=('etc/peyk/peyk.conf')
 source_x86_64=("$pkgname-$pkgver-x86_64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_amd64.tar.gz")
 source_aarch64=("$pkgname-$pkgver-aarch64.tar.gz::$url/releases/download/v$pkgver/peyk_${pkgver}_linux_arm64.tar.gz")
-sha256sums_x86_64=('fb6ee6f65bd99f48f49fe3b18440fcf7102c3309005c05d143f3144c5e1b7d82')
-sha256sums_aarch64=('21f9b5a54a2398170ea9843678ab7799867cd8162507f79a741f77179f2ede15')
+sha256sums_x86_64=('7d098e78a4512234cbce417ad08e78a62d5d94ebb37ff6a72d8d8ce93eb814d0')
+sha256sums_aarch64=('b1128a50c425c092b61577f9f3c33ae1ffa325e19ef5f5e8be58b63b54107a2f')
 
 package() {
   install -Dm755 peyk "$pkgdir/usr/bin/peyk"
