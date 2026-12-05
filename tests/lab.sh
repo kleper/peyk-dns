@@ -73,6 +73,8 @@ cat > "$T/prov/sub.example.com.zone" <<Z
 @ NS ns
 ns A 127.0.0.6
 deep A 192.0.2.66
+short 2 A 192.0.2.97
+pf 20 A 192.0.2.98
 Z
 : > "$T/pids"
 n=2; for d in root com net ex prov; do

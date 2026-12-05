@@ -326,14 +326,17 @@ type ckey struct {
 type entry struct {
 	rrs   []rr
 	exp   int64
+	ttl   uint32      // as cached, to tell when it is nearly used up
+	pf    atomic.Bool // a prefetch for it is under way
 	neg   bool
 	rcode int
 }
 
 type cache struct {
-	mu  sync.RWMutex
-	m   map[ckey]*entry
-	max int
+	mu    sync.RWMutex
+	m     map[ckey]*entry
+	max   int
+	stale int64 // seconds an expired entry is kept for serve-stale
 }
 
 func newCache(max int) *cache { return &cache{m: make(map[ckey]*entry), max: max} }
@@ -358,19 +361,53 @@ func (c *cache) get(n name, t uint16) (*entry, bool) {
 	return out, true
 }
 
+// staleTTL is the TTL given with stale answers (RFC 8767 suggests 30s).
+const staleTTL = 30
+
+// getStale is get for serve-stale: an entry that expired less than the
+// stale window ago is returned, with a TTL of 30 seconds.
+func (c *cache) getStale(n name, t uint16) (*entry, bool) {
+	c.mu.RLock()
+	e := c.m[ckey{n, t}]
+	c.mu.RUnlock()
+	if e == nil || e.exp+c.stale <= time.Now().Unix() {
+		return nil, false
+	}
+	out := &entry{neg: e.neg, rcode: e.rcode, rrs: make([]rr, len(e.rrs))}
+	copy(out.rrs, e.rrs)
+	for i := range out.rrs {
+		out.rrs[i].ttl = staleTTL
+	}
+	return out, true
+}
+
+// nearlyExpired says whether a cached answer has used up 90% of its TTL,
+// and claims the prefetch if so (only one per entry).
+func (c *cache) nearlyExpired(n name, t uint16) bool {
+	c.mu.RLock()
+	e := c.m[ckey{n, t}]
+	c.mu.RUnlock()
+	if e == nil || e.neg || e.ttl < 10 {
+		return false
+	}
+	left := e.exp - time.Now().Unix()
+	return left > 0 && left*10 < int64(e.ttl) && e.pf.CompareAndSwap(false, true)
+}
+
 func (c *cache) put(n name, t uint16, e *entry, ttl uint32) {
 	if ttl == 0 {
 		return
 	}
 	now := time.Now().Unix()
 	e.exp = now + int64(ttl)
+	e.ttl = ttl
 	c.mu.Lock()
 	if len(c.m) >= c.max {
 		// Make room: drop expired entries seen in a bounded scan, and if
 		// that frees nothing, drop a handful of arbitrary ones.
 		seen, freed := 0, 0
 		for k, v := range c.m {
-			if seen++; v.exp <= now || (freed == 0 && seen > 200) {
+			if seen++; v.exp+c.stale <= now || (freed == 0 && seen > 200) {
 				delete(c.m, k)
 				freed++
 			}
@@ -398,6 +435,7 @@ type srvStat struct {
 
 type resolver struct {
 	cache *cache // answers that may be given to clients
+	fail  *cache // recent failures, kept apart so stale answers survive them
 	deleg *cache // zone cuts: NS sets learned from referrals
 	glue  *cache // name-server addresses from referrals; never served to clients
 	roots []netip.Addr
@@ -412,6 +450,8 @@ type resolver struct {
 	flight   map[ckey]*call
 
 	nQueries, nHits, nUpstream, nFail atomic.Uint64
+	nStale, nPrefetch                 atomic.Uint64
+	prefetch                          bool
 }
 
 type call struct {
@@ -914,34 +954,115 @@ func (r *resolver) resolve(rc *reqCtx, qname name, qtype uint16, depth int) (res
 	return
 }
 
+// staleWait is how long a client waits for a fresh answer before getting
+// a stale one, when there is one (RFC 8767 suggests 1.8 seconds).
+const staleWait = 1800 * time.Millisecond
+
+// staleResult answers from expired cache entries, following CNAMEs.
+func (r *resolver) staleResult(qname name, qtype uint16) (res result, ok bool) {
+	if r.cache.stale == 0 {
+		return res, false
+	}
+	for hop := 0; hop <= maxCNAME; hop++ {
+		if e, ok := r.cache.getStale(qname, 0); ok {
+			res.rcode, res.soa = rcNXDomain, e.rrs
+			return res, true
+		}
+		if e, ok := r.cache.getStale(qname, qtype); ok {
+			if e.neg {
+				res.rcode, res.soa = e.rcode, e.rrs
+			} else {
+				res.rrs = append(res.rrs, e.rrs...)
+			}
+			return res, true
+		}
+		e, ok := r.cache.getStale(qname, typeCNAME)
+		if qtype == typeCNAME || !ok || e.neg || len(e.rrs) == 0 {
+			return res, false
+		}
+		res.rrs = append(res.rrs, e.rrs[0])
+		qname = e.rrs[0].target
+	}
+	return res, false
+}
+
 // lookup is resolve for client queries: identical questions in flight share
-// one resolution, and failures are remembered briefly.
+// one resolution, and failures are remembered briefly. When the fresh
+// answer fails or is slow, a stale one is given if there is one; the
+// resolution carries on in the background and refreshes the cache.
 func (r *resolver) lookup(qname name, qtype uint16) result {
+	if _, failed := r.fail.get(qname, qtype); failed {
+		if st, ok := r.staleResult(qname, qtype); ok {
+			r.nStale.Add(1)
+			return st
+		}
+		return result{rcode: rcServFail}
+	}
 	k := ckey{qname, qtype}
 	r.flightMu.Lock()
-	if c, ok := r.flight[k]; ok {
-		r.flightMu.Unlock()
-		<-c.done
-		return c.res
+	c, ok := r.flight[k]
+	if !ok {
+		c = &call{done: make(chan struct{})}
+		r.flight[k] = c
+		go func() {
+			c.res = r.resolveTop(qname, qtype)
+			r.flightMu.Lock()
+			delete(r.flight, k)
+			r.flightMu.Unlock()
+			close(c.done)
+		}()
 	}
-	c := &call{done: make(chan struct{})}
-	r.flight[k] = c
 	r.flightMu.Unlock()
 
+	var slow <-chan time.Time
+	if r.cache.stale > 0 {
+		t := time.NewTimer(staleWait)
+		defer t.Stop()
+		slow = t.C
+	}
+	for {
+		select {
+		case <-c.done:
+			if c.res.rcode == rcServFail {
+				if st, ok := r.staleResult(qname, qtype); ok {
+					r.nStale.Add(1)
+					return st
+				}
+			}
+			return c.res
+		case <-slow:
+			slow = nil
+			if st, ok := r.staleResult(qname, qtype); ok {
+				r.nStale.Add(1)
+				return st
+			}
+		}
+	}
+}
+
+func (r *resolver) resolveTop(qname name, qtype uint16) result {
 	before := r.nUpstream.Load()
 	rc := &reqCtx{deadline: time.Now().Add(clientTimeout), budget: queryBudget}
-	c.res = r.resolve(rc, qname, qtype, 0)
-	if c.res.rcode == rcServFail {
+	res := r.resolve(rc, qname, qtype, 0)
+	switch {
+	case res.rcode == rcServFail:
 		r.nFail.Add(1)
-		r.cache.put(qname, qtype, &entry{neg: true, rcode: rcServFail}, failTTL)
-	} else if r.nUpstream.Load() == before {
+		r.fail.put(qname, qtype, &entry{neg: true, rcode: rcServFail}, failTTL)
+	case r.nUpstream.Load() == before:
 		r.nHits.Add(1)
+		if r.prefetch && r.cache.nearlyExpired(qname, qtype) {
+			go r.refresh(qname, qtype)
+		}
 	}
-	r.flightMu.Lock()
-	delete(r.flight, k)
-	r.flightMu.Unlock()
-	close(c.done)
-	return c.res
+	return res
+}
+
+// refresh resolves a popular name again shortly before it expires, so the
+// next client gets it from the cache instead of waiting.
+func (r *resolver) refresh(qname name, qtype uint16) {
+	r.nPrefetch.Add(1)
+	rc := &reqCtx{deadline: time.Now().Add(clientTimeout), budget: queryBudget}
+	r.iterate(rc, qname, qtype, 0)
 }
 
 // ---------------------------------------------------------------- front end
@@ -1233,7 +1354,8 @@ func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
 type settings struct {
 	listen, allowed, roots listFlag
 	size                   int
-	only4                  bool
+	only4, prefetch        bool
+	stale                  time.Duration
 	port                   uint
 	config                 string
 	showVersion            bool
@@ -1282,6 +1404,8 @@ func parseArgs(args []string) (*settings, error) {
 	fs.Var(&st.roots, "root", "root server address to use instead of the built-in list; repeatable (for labs and testing)")
 	fs.IntVar(&st.size, "cache", 200000, "maximum number of cached record sets")
 	fs.BoolVar(&st.only4, "4", false, "query upstream servers over IPv4 only")
+	fs.DurationVar(&st.stale, "stale", 24*time.Hour, "serve expired answers for up to this long when the fresh lookup fails or is slow (RFC 8767); 0 turns it off")
+	fs.BoolVar(&st.prefetch, "prefetch", true, "refresh popular answers shortly before they expire")
 	fs.UintVar(&st.port, "port", 53, "upstream server port (for labs and testing)")
 	fs.StringVar(&st.config, "config", "", "file of flags, one per line (\"allow 10.0.0.0/8\"); reread on SIGHUP")
 	fs.BoolVar(&st.showVersion, "version", false, "print the version and exit")
@@ -1349,6 +1473,7 @@ func (r *resolver) reload(old *settings) *settings {
 	r.cache.setMax(st.size)
 	r.deleg.setMax(st.size / 4)
 	r.glue.setMax(st.size / 4)
+	r.fail.setMax(st.size / 4)
 	if fmt.Sprint(st.listen, st.roots, st.only4, st.port) != fmt.Sprint(old.listen, old.roots, old.only4, old.port) {
 		log.Printf("reload: -listen, -root, -4 and -port only change on restart")
 	}
@@ -1371,9 +1496,14 @@ func main() {
 	}
 	log.SetFlags(0)
 	listen, roots := st.listen, st.roots
+	if st.stale < 0 || st.stale > 7*24*time.Hour {
+		log.Fatal("-stale must be between 0 and 7 days")
+	}
 
-	r := &resolver{cache: newCache(st.size), deleg: newCache(st.size / 4), glue: newCache(st.size / 4),
-		stat: map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
+	r := &resolver{cache: newCache(st.size), deleg: newCache(st.size / 4), glue: newCache(st.size / 4), fail: newCache(st.size / 4),
+		prefetch: st.prefetch,
+		stat:     map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(st.port), lab: len(roots) > 0}
+	r.cache.stale = int64(st.stale / time.Second)
 	if !st.only4 {
 		// Connecting a UDP socket sends nothing; it only checks for a route.
 		if c, err := net.Dial("udp6", "[2001:500:2f::f]:53"); err == nil {
@@ -1448,14 +1578,14 @@ func main() {
 		case syscall.SIGHUP:
 			st = r.reload(st)
 		case syscall.SIGUSR2:
-			n := r.cache.flush() + r.deleg.flush() + r.glue.flush()
+			n := r.cache.flush() + r.deleg.flush() + r.glue.flush() + r.fail.flush()
 			log.Printf("cache flushed (%d record sets dropped)", n)
 		case syscall.SIGUSR1:
 			r.cache.mu.RLock()
 			n := len(r.cache.m)
 			r.cache.mu.RUnlock()
-			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, cached sets %d",
-				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), n)
+			log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, stale answers %d, prefetches %d, cached sets %d",
+				r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), r.nStale.Load(), r.nPrefetch.Load(), n)
 		default:
 			log.Printf("%v, exiting", s)
 			return

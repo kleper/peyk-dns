@@ -92,4 +92,35 @@ if T:
     os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
     ok('SIGUSR2 flushes the cache', 'cache flushed' in log() and log().rsplit('cached sets ',1)[1].split()[0] == '0')
     r=q('www.example.com','A'); ok('resolves again from the roots after a flush', a(r)==['192.0.2.10'])
+
+# serve-stale (RFC 8767) and prefetch
+if T:
+    import subprocess
+    def stats():
+        os.kill(pid, signal.SIGUSR1); time.sleep(0.3)
+        line=log().rsplit('queries ',1)[1]
+        return {k: int(v) for v,k in [(x.split()[-1], ' '.join(x.split()[:-1])) for x in ('queries '+line.split('\n')[0]).split(', ')]}
+    r=q('short.sub.example.com','A'); ok('short-TTL record cached', a(r)==['192.0.2.97'])
+    subprocess.run(['pkill','-STOP','-f','127.0.0.6:5300'])
+    time.sleep(3)
+    t0=time.time(); r=q('short.sub.example.com','A',timeout=6); dt=time.time()-t0
+    ok('authority frozen and record expired: stale answer instead of SERVFAIL, within 1.8s (%.1fs)' % dt, a(r)==['192.0.2.97'] and dt < 2.2)
+    ok('stale answer carries TTL 30', r.answer[0].ttl==30)
+    time.sleep(1)
+    t0=time.time(); r=q('short.sub.example.com','A',timeout=6); dt=time.time()-t0
+    ok('while the failure is remembered: stale answer at once (%.2fs)' % dt, a(r)==['192.0.2.97'] and dt < 0.5)
+    subprocess.run(['pkill','-CONT','-f','127.0.0.6:5300'])
+    time.sleep(6)
+    r=q('short.sub.example.com','A')
+    ok('authority back: fresh answer again', a(r)==['192.0.2.97'] and r.answer[0].ttl<=2)
+    ok('stale answers counted', stats().get('stale answers',0) >= 2)
+    # prefetch: a 20s record asked for again when under 10% of its TTL is left
+    r=q('pf.sub.example.com','A'); t0=time.time()
+    time.sleep(max(0, 18.6-(time.time()-t0)))
+    p0=stats().get('prefetches',0)
+    r=q('pf.sub.example.com','A'); time.sleep(0.5)
+    ok('nearly expired popular answer triggers a prefetch', stats().get('prefetches',0)==p0+1)
+    time.sleep(max(0, 21.5-(time.time()-t0)))
+    r=q('pf.sub.example.com','A')
+    ok('after the original TTL ran out the answer is still cached and fresh (ttl %d)' % r.answer[0].ttl, a(r)==['192.0.2.98'] and r.answer[0].ttl >= 15)
 print('FAILS',fails)
