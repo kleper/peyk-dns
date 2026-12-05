@@ -1,0 +1,85 @@
+#!/bin/sh
+# Builds a private DNS tree on loopback (root, com, net, leaf zones) out of
+# Ferman DNS instances plus two misbehaving servers, then points Peyk at it.
+# usage: tests/lab.sh /path/to/ferman /path/to/peyk /scratch/dir
+set -e
+FERMAN=$1; PEYK=$2; T=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+rm -rf "$T"; mkdir -p "$T/root" "$T/com" "$T/net" "$T/ex" "$T/prov"
+SOA='1 3600 900 604800 300'
+cat > "$T/root/root.zone" <<Z
+\$ORIGIN .
+\$TTL 3600
+@ SOA a.root. hostmaster.root. $SOA
+@ NS a.root.
+a.root. A 127.0.0.2
+com. NS a.nic.com.
+a.nic.com. A 127.0.0.3
+net. NS a.nic.net.
+a.nic.net. A 127.0.0.4
+Z
+cat > "$T/com/com.zone" <<Z
+\$TTL 3600
+@ SOA a.nic.com. h.nic.com. $SOA
+@ NS a.nic
+a.nic A 127.0.0.3
+example NS ns2.example
+example NS ns1.example
+ns1.example A 127.0.0.5
+ns2.example A 127.0.0.9
+glueless NS ns.provider.net.
+evil NS ns.evil
+ns.evil A 127.0.0.7
+nocase NS ns.nocase
+ns.nocase A 127.0.0.8
+Z
+cat > "$T/net/net.zone" <<Z
+\$TTL 3600
+@ SOA a.nic.net. h.nic.net. $SOA
+@ NS a.nic
+a.nic A 127.0.0.4
+provider NS ns.provider
+ns.provider A 127.0.0.6
+Z
+cat > "$T/ex/example.com.zone" <<Z
+\$TTL 3600
+@ SOA ns1 hostmaster $SOA
+@ NS ns1
+@ NS ns2
+ns1 A 127.0.0.5
+ns2 A 127.0.0.9
+www 300 A 192.0.2.10
+www 300 AAAA 2001:db8::10
+alias CNAME www
+ext CNAME host.glueless.com.
+*.wild A 192.0.2.80
+mx MX 10 www
+sub NS ns.sub
+ns.sub A 127.0.0.6
+Z
+i=0; while [ $i -lt 40 ]; do echo "big TXT \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx-$i\"" >> "$T/ex/example.com.zone"; i=$((i+1)); done
+cat > "$T/prov/provider.net.zone" <<Z
+@ SOA ns hostmaster $SOA
+@ NS ns
+ns A 127.0.0.6
+Z
+cat > "$T/prov/glueless.com.zone" <<Z
+@ SOA ns.provider.net. hostmaster $SOA
+@ NS ns.provider.net.
+host A 192.0.2.55
+Z
+cat > "$T/prov/sub.example.com.zone" <<Z
+@ SOA ns hostmaster $SOA
+@ NS ns
+ns A 127.0.0.6
+deep A 192.0.2.66
+Z
+: > "$T/pids"
+n=2; for d in root com net ex prov; do
+  "$FERMAN" -listen 127.0.0.$n:5300 -zones "$T/$d" > "$T/$d.log" 2>&1 & echo $! >> "$T/pids"
+  [ $d = net ] && n=5 || n=$((n+1))
+done
+python3 "$HERE/badservers.py" > "$T/bad.log" 2>&1 & echo $! >> "$T/pids"
+"$PEYK" -listen 127.0.0.1:5399 -root 127.0.0.2 -port 5300 -4 -allow 127.0.0.1/32 > "$T/peyk.log" 2>&1 & echo $! > "$T/peyk.pid"
+cat "$T/peyk.pid" >> "$T/pids"
+sleep 1

@@ -1,0 +1,1330 @@
+// Peyk DNS - a small recursive-only DNS resolver.
+//
+// One static binary, no dependencies outside the Go standard library.
+// It walks the DNS tree from the root servers itself (no forwarding),
+// caches what it learns, and answers only the clients you allow.
+// No authoritative data, no DNSSEC validation. See README.md.
+package main
+
+import (
+	"bytes"
+	crand "crypto/rand"
+	"encoding/binary"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"math/rand/v2"
+	"net"
+	"net/netip"
+	"os"
+	"os/signal"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+const (
+	typeA     = 1
+	typeNS    = 2
+	typeCNAME = 5
+	typeSOA   = 6
+	typePTR   = 12
+	typeHINFO = 13
+	typeMX    = 15
+	typeAAAA  = 28
+	typeSRV   = 33
+	typeOPT   = 41
+	typeDS    = 43
+	typeANY   = 255
+
+	rcNoError  = 0
+	rcFormErr  = 1
+	rcServFail = 2
+	rcNXDomain = 3
+	rcNotImp   = 4
+	rcRefused  = 5
+	rcBadVers  = 16
+
+	maxUDPPayload = 1232            // EDNS size we advertise and honour
+	maxTTL        = 86400           // cap on how long anything is cached
+	maxNegTTL     = 3600            // cap on negative answers
+	minInfraTTL   = 10              // floor for delegations and glue
+	failTTL       = 5               // how long a SERVFAIL is remembered
+	maxCNAME      = 12              // CNAME hops per query
+	maxReferrals  = 30              // delegation steps per lookup
+	maxDepth      = 6               // nested lookups for name-server addresses
+	maxTries      = 5               // servers tried per delegation step
+	maxNSLookups  = 3               // glueless name servers resolved per step
+	queryBudget   = 64              // upstream queries allowed per client query
+	clientTimeout = 8 * time.Second // total time allowed per client query
+	udpTimeout    = 1500 * time.Millisecond
+	tcpTimeout    = 3 * time.Second
+	maxInflight   = 4000 // concurrent client queries being resolved
+)
+
+// name is a domain name in lowercase wire format, e.g. "\x03www\x07example\x03com\x00".
+type name string
+
+const root name = "\x00"
+
+func (n name) parent() name {
+	if len(n) <= 1 {
+		return ""
+	}
+	return n[1+int(n[0]):]
+}
+
+// isSub reports whether child is at or below par.
+func isSub(child, par name) bool {
+	for c := child; c != ""; c = c.parent() {
+		if c == par {
+			return true
+		}
+	}
+	return false
+}
+
+func (n name) String() string {
+	if n == root || n == "" {
+		return "."
+	}
+	var sb strings.Builder
+	for len(n) > 1 {
+		l := int(n[0])
+		for _, c := range []byte(n[1 : 1+l]) {
+			if c <= ' ' || c > '~' || c == '.' || c == '\\' {
+				fmt.Fprintf(&sb, "\\%03d", c)
+			} else {
+				sb.WriteByte(c)
+			}
+		}
+		sb.WriteByte('.')
+		n = n[1+l:]
+	}
+	return sb.String()
+}
+
+func mustName(s string) name {
+	var out []byte
+	for _, l := range strings.Split(strings.Trim(strings.ToLower(s), "."), ".") {
+		if l != "" {
+			out = append(append(out, byte(len(l))), l...)
+		}
+	}
+	return name(append(out, 0))
+}
+
+type rr struct {
+	name   name
+	typ    uint16
+	class  uint16
+	ttl    uint32
+	data   []byte // rdata with any names decompressed
+	target name   // name inside the rdata (NS, CNAME, MX, SRV ...), if any
+}
+
+// ---------------------------------------------------------------- wire
+
+type msg struct {
+	id, flags     uint16
+	qname         name
+	qraw          []byte // question name exactly as it appeared on the wire
+	qtype, qclass uint16
+	an, ns, ar    []rr
+	edns          bool
+	ednsSize      int
+	ednsVer       byte
+}
+
+func (m *msg) rcode() int { return int(m.flags & 0xF) }
+
+var errWire = errors.New("malformed message")
+
+// readName decodes a possibly compressed name starting at off.
+func readName(b []byte, off int) (name, int, error) {
+	out := make([]byte, 0, 64)
+	next := -1
+	for {
+		if off >= len(b) {
+			return "", 0, errWire
+		}
+		l := int(b[off])
+		switch {
+		case l == 0:
+			if next < 0 {
+				next = off + 1
+			}
+			return name(append(out, 0)), next, nil
+		case l&0xC0 == 0xC0:
+			if off+1 >= len(b) {
+				return "", 0, errWire
+			}
+			p := (l&0x3F)<<8 | int(b[off+1])
+			if next < 0 {
+				next = off + 2
+			}
+			if p >= off { // pointers must go backwards, which also rules out loops
+				return "", 0, errWire
+			}
+			off = p
+		case l > 63:
+			return "", 0, errWire
+		default:
+			if off+1+l > len(b) || len(out)+l+1 > 254 {
+				return "", 0, errWire
+			}
+			out = append(out, byte(l))
+			for _, c := range b[off+1 : off+1+l] {
+				if c >= 'A' && c <= 'Z' {
+					c += 0x20
+				}
+				out = append(out, c)
+			}
+			off += 1 + l
+		}
+	}
+}
+
+// normRdata copies rdata, expanding compressed names for the types that may
+// carry them, so records can be re-sent in any message.
+func normRdata(b []byte, s, e int, typ uint16) ([]byte, name, error) {
+	one := func(skip int) ([]byte, name, error) {
+		if e-s < skip+1 {
+			return nil, "", errWire
+		}
+		n, end, err := readName(b, s+skip)
+		if err != nil || end != e {
+			return nil, "", errWire
+		}
+		return append(append([]byte{}, b[s:s+skip]...), n...), n, nil
+	}
+	switch typ {
+	case typeNS, typeCNAME, typePTR, 39, 3, 4, 7, 8, 9: // + DNAME, MD, MF, MB, MG, MR
+		return one(0)
+	case typeMX, 18, 21, 36: // + AFSDB, RT, KX
+		return one(2)
+	case typeSRV:
+		return one(6)
+	case typeSOA, 14, 17: // + MINFO, RP
+		n1, o, err := readName(b, s)
+		if err != nil || o > e {
+			return nil, "", errWire
+		}
+		n2, o2, err := readName(b, o)
+		if err != nil || o2 > e || (typ == typeSOA && e-o2 != 20) || (typ != typeSOA && o2 != e) {
+			return nil, "", errWire
+		}
+		return append(append([]byte(n1), n2...), b[o2:e]...), "", nil
+	}
+	return append([]byte{}, b[s:e]...), "", nil
+}
+
+func parseMsg(b []byte) (*msg, error) {
+	if len(b) < 12 {
+		return nil, errWire
+	}
+	m := &msg{id: binary.BigEndian.Uint16(b), flags: binary.BigEndian.Uint16(b[2:])}
+	if binary.BigEndian.Uint16(b[4:]) != 1 {
+		return nil, errWire
+	}
+	var err error
+	off := 12
+	if m.qname, off, err = readName(b, off); err != nil || off+4 > len(b) {
+		return nil, errWire
+	}
+	m.qraw = b[12:off]
+	m.qtype = binary.BigEndian.Uint16(b[off:])
+	m.qclass = binary.BigEndian.Uint16(b[off+2:])
+	off += 4
+	truncated := m.flags&0x0200 != 0
+	for sec, dst := range []*[]rr{&m.an, &m.ns, &m.ar} {
+		for i := int(binary.BigEndian.Uint16(b[6+2*sec:])); i > 0; i-- {
+			var r rr
+			if r.name, off, err = readName(b, off); err != nil || off+10 > len(b) {
+				if truncated {
+					return m, nil
+				}
+				return nil, errWire
+			}
+			r.typ = binary.BigEndian.Uint16(b[off:])
+			r.class = binary.BigEndian.Uint16(b[off+2:])
+			r.ttl = binary.BigEndian.Uint32(b[off+4:])
+			end := off + 10 + int(binary.BigEndian.Uint16(b[off+8:]))
+			if end > len(b) {
+				if truncated {
+					return m, nil
+				}
+				return nil, errWire
+			}
+			if r.typ == typeOPT {
+				if sec == 2 {
+					m.edns, m.ednsSize, m.ednsVer = true, int(r.class), byte(r.ttl>>16)
+				}
+				off = end
+				continue
+			}
+			if r.ttl > 1<<31-1 {
+				r.ttl = 0
+			}
+			if r.data, r.target, err = normRdata(b, off+10, end, r.typ); err != nil {
+				return nil, errWire
+			}
+			off = end
+			*dst = append(*dst, r)
+		}
+	}
+	return m, nil
+}
+
+type packer struct {
+	buf  []byte
+	comp map[name]int
+}
+
+func (p *packer) name(n name) {
+	for len(n) > 1 {
+		if off, ok := p.comp[n]; ok {
+			p.buf = append(p.buf, 0xC0|byte(off>>8), byte(off))
+			return
+		}
+		if len(p.buf) < 0x4000 {
+			p.comp[n] = len(p.buf)
+		}
+		l := 1 + int(n[0])
+		p.buf = append(p.buf, n[:l]...)
+		n = n[l:]
+	}
+	p.buf = append(p.buf, 0)
+}
+
+func (p *packer) rr(r rr) {
+	p.name(r.name)
+	p.buf = binary.BigEndian.AppendUint16(p.buf, r.typ)
+	p.buf = binary.BigEndian.AppendUint16(p.buf, 1)
+	p.buf = binary.BigEndian.AppendUint32(p.buf, r.ttl)
+	p.buf = binary.BigEndian.AppendUint16(p.buf, uint16(len(r.data)))
+	p.buf = append(p.buf, r.data...)
+}
+
+// ---------------------------------------------------------------- cache
+
+type ckey struct {
+	n name
+	t uint16
+}
+
+// entry is a cached RRset or a cached negative answer. For negative answers
+// rrs holds the SOA (if the server sent one) and rcode says which kind.
+type entry struct {
+	rrs   []rr
+	exp   int64
+	neg   bool
+	rcode int
+}
+
+type cache struct {
+	mu  sync.RWMutex
+	m   map[ckey]*entry
+	max int
+}
+
+func newCache(max int) *cache { return &cache{m: make(map[ckey]*entry), max: max} }
+
+// get returns a copy of the entry with TTLs counted down.
+func (c *cache) get(n name, t uint16) (*entry, bool) {
+	c.mu.RLock()
+	e := c.m[ckey{n, t}]
+	c.mu.RUnlock()
+	if e == nil {
+		return nil, false
+	}
+	left := e.exp - time.Now().Unix()
+	if left <= 0 {
+		return nil, false
+	}
+	out := &entry{neg: e.neg, rcode: e.rcode, rrs: make([]rr, len(e.rrs))}
+	copy(out.rrs, e.rrs)
+	for i := range out.rrs {
+		out.rrs[i].ttl = uint32(left)
+	}
+	return out, true
+}
+
+func (c *cache) put(n name, t uint16, e *entry, ttl uint32) {
+	if ttl == 0 {
+		return
+	}
+	now := time.Now().Unix()
+	e.exp = now + int64(ttl)
+	c.mu.Lock()
+	if len(c.m) >= c.max {
+		// Make room: drop expired entries seen in a bounded scan, and if
+		// that frees nothing, drop a handful of arbitrary ones.
+		seen, freed := 0, 0
+		for k, v := range c.m {
+			if seen++; v.exp <= now || (freed == 0 && seen > 200) {
+				delete(c.m, k)
+				freed++
+			}
+			if seen > 256 {
+				break
+			}
+		}
+	}
+	c.m[ckey{n, t}] = e
+	c.mu.Unlock()
+}
+
+func (c *cache) del(n name, t uint16) {
+	c.mu.Lock()
+	delete(c.m, ckey{n, t})
+	c.mu.Unlock()
+}
+
+// ---------------------------------------------------------------- resolver
+
+type srvStat struct {
+	rtt       time.Duration
+	failUntil time.Time
+}
+
+type resolver struct {
+	cache *cache // answers that may be given to clients
+	deleg *cache // zone cuts: NS sets learned from referrals
+	glue  *cache // name-server addresses from referrals; never served to clients
+	roots []netip.Addr
+	port  uint16
+	use6  bool
+	lab   bool // custom roots: allow loopback name servers (testing)
+
+	statMu sync.Mutex
+	stat   map[netip.Addr]*srvStat
+
+	flightMu sync.Mutex
+	flight   map[ckey]*call
+
+	nQueries, nHits, nUpstream, nFail atomic.Uint64
+}
+
+type call struct {
+	done chan struct{}
+	res  result
+}
+
+type result struct {
+	rrs   []rr
+	rcode int
+	soa   []rr
+}
+
+// reqCtx bounds the work done for one client query.
+type reqCtx struct {
+	deadline time.Time
+	budget   int
+}
+
+var errGiveUp = errors.New("out of time or query budget")
+
+func rttScore(s *srvStat, now time.Time) time.Duration {
+	if s == nil {
+		return time.Duration(rand.IntN(40)) * time.Millisecond // unknown: try it soon
+	}
+	if s.failUntil.After(now) {
+		return 10*time.Second + s.rtt
+	}
+	return s.rtt
+}
+
+// order sorts servers fastest first, with failing servers last.
+func (r *resolver) order(addrs []netip.Addr) []netip.Addr {
+	type scored struct {
+		a netip.Addr
+		s time.Duration
+	}
+	now := time.Now()
+	sc := make([]scored, 0, len(addrs))
+	seen := make(map[netip.Addr]bool, len(addrs))
+	r.statMu.Lock()
+	for _, a := range addrs {
+		if !seen[a] {
+			seen[a] = true
+			sc = append(sc, scored{a, rttScore(r.stat[a], now)})
+		}
+	}
+	r.statMu.Unlock()
+	sort.Slice(sc, func(i, j int) bool { return sc[i].s < sc[j].s })
+	out := make([]netip.Addr, len(sc))
+	for i := range sc {
+		out[i] = sc[i].a
+	}
+	return out
+}
+
+func (r *resolver) record(a netip.Addr, rtt time.Duration, ok bool) {
+	r.statMu.Lock()
+	s := r.stat[a]
+	if s == nil {
+		if len(r.stat) > 50000 {
+			clear(r.stat)
+		}
+		s = &srvStat{rtt: rtt}
+		r.stat[a] = s
+	}
+	if ok {
+		s.rtt = (s.rtt*7 + rtt) / 8
+		s.failUntil = time.Time{}
+	} else {
+		s.failUntil = time.Now().Add(30 * time.Second)
+	}
+	r.statMu.Unlock()
+}
+
+// usable rejects name-server addresses a hostile zone could use to make the
+// resolver talk to itself or to link-local hosts.
+func (r *resolver) usable(a netip.Addr) bool {
+	if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() {
+		return false
+	}
+	if a.Is6() && !r.use6 {
+		return false
+	}
+	return r.lab || (!a.IsLoopback() && !a.IsLinkLocalUnicast())
+}
+
+// buildQuery makes an upstream query with a random ID and random letter case
+// in the name (0x20), both of which the reply must echo exactly.
+func buildQuery(qname name, qtype uint16, edns bool) (q []byte, id uint16, qraw []byte) {
+	var rnd [34]byte
+	crand.Read(rnd[:])
+	id = binary.BigEndian.Uint16(rnd[:])
+	q = make([]byte, 12, 12+len(qname)+15)
+	binary.BigEndian.PutUint16(q, id)
+	q[5] = 1
+	q = append(q, qname...)
+	qraw = q[12:]
+	bit := 0
+	for i := 0; i < len(qraw)-1; {
+		l := int(qraw[i])
+		for j := i + 1; j <= i+l; j++ {
+			if c := qraw[j]; c >= 'a' && c <= 'z' {
+				if rnd[2+(bit>>3)&31]>>(bit&7)&1 == 1 {
+					qraw[j] = c - 0x20
+				}
+				bit++
+			}
+		}
+		i += 1 + l
+	}
+	q = binary.BigEndian.AppendUint16(q, qtype)
+	q = binary.BigEndian.AppendUint16(q, 1)
+	qraw = q[12 : 12+len(qname)]
+	if edns {
+		q[11] = 1
+		q = append(q, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, 0, 0, 0, 0, 0, 0)
+	}
+	return q, id, qraw
+}
+
+// accept checks that b is the reply to our query. Anything else is ignored,
+// so a flood of forged packets cannot stand in for the real answer.
+func accept(b []byte, id uint16, qraw []byte, qtype uint16) *msg {
+	if len(b) < 12 || binary.BigEndian.Uint16(b) != id {
+		return nil
+	}
+	flags := binary.BigEndian.Uint16(b[2:])
+	if flags&0x8000 == 0 || flags>>11&0xF != 0 {
+		return nil
+	}
+	if binary.BigEndian.Uint16(b[4:]) == 0 && flags&0xF == rcFormErr {
+		return &msg{id: id, flags: flags} // old server that chokes on EDNS
+	}
+	m, err := parseMsg(b)
+	if err != nil || !bytes.Equal(m.qraw, qraw) || m.qtype != qtype || m.qclass != 1 {
+		return nil
+	}
+	return m
+}
+
+var bufPool = sync.Pool{New: func() any { b := make([]byte, 4096); return &b }}
+
+func (r *resolver) exchange(rc *reqCtx, a netip.Addr, qname name, qtype uint16) (*msg, error) {
+	m, err := r.exchangeOnce(rc, a, qname, qtype, true)
+	if err == nil && m.rcode() == rcFormErr {
+		m, err = r.exchangeOnce(rc, a, qname, qtype, false)
+	}
+	return m, err
+}
+
+func (r *resolver) exchangeOnce(rc *reqCtx, a netip.Addr, qname name, qtype uint16, edns bool) (*msg, error) {
+	left := time.Until(rc.deadline)
+	if rc.budget <= 0 || left <= 0 {
+		return nil, errGiveUp
+	}
+	rc.budget--
+	r.nUpstream.Add(1)
+	q, id, qraw := buildQuery(qname, qtype, edns)
+	ap := netip.AddrPortFrom(a, r.port)
+	start := time.Now()
+
+	// A fresh socket per query gives a random source port, and connecting it
+	// means the kernel only delivers packets from the server we asked.
+	c, err := net.DialUDP("udp", nil, net.UDPAddrFromAddrPort(ap))
+	if err != nil {
+		r.record(a, 0, false)
+		return nil, err
+	}
+	defer c.Close()
+	c.SetDeadline(start.Add(min(udpTimeout, left)))
+	if _, err = c.Write(q); err != nil {
+		r.record(a, 0, false)
+		return nil, err
+	}
+	bp := bufPool.Get().(*[]byte)
+	defer bufPool.Put(bp)
+	var m *msg
+	for m == nil {
+		n, err := c.Read(*bp)
+		if err != nil {
+			r.record(a, 0, false)
+			return nil, err
+		}
+		m = accept((*bp)[:n], id, qraw, qtype)
+	}
+	r.record(a, time.Since(start), true)
+	if m.flags&0x0200 == 0 {
+		return m, nil
+	}
+
+	// Truncated: ask again over TCP.
+	left = time.Until(rc.deadline)
+	if left <= 0 {
+		return nil, errGiveUp
+	}
+	tc, err := net.DialTimeout("tcp", ap.String(), min(tcpTimeout, left))
+	if err != nil {
+		return nil, err
+	}
+	defer tc.Close()
+	tc.SetDeadline(time.Now().Add(min(tcpTimeout, left)))
+	out := binary.BigEndian.AppendUint16(make([]byte, 0, len(q)+2), uint16(len(q)))
+	if _, err = tc.Write(append(out, q...)); err != nil {
+		return nil, err
+	}
+	var lb [2]byte
+	if _, err = io.ReadFull(tc, lb[:]); err != nil {
+		return nil, err
+	}
+	body := make([]byte, binary.BigEndian.Uint16(lb[:]))
+	if _, err = io.ReadFull(tc, body); err != nil {
+		return nil, err
+	}
+	if m = accept(body, id, qraw, qtype); m == nil || m.flags&0x0200 != 0 {
+		return nil, errWire
+	}
+	return m, nil
+}
+
+// closestCut returns the deepest zone at or above n whose servers we know.
+func (r *resolver) closestCut(n name) name {
+	for ; n != root && n != ""; n = n.parent() {
+		if _, ok := r.deleg.get(n, typeNS); ok {
+			return n
+		}
+	}
+	return root
+}
+
+func addrOf(x rr) (netip.Addr, bool) {
+	if (x.typ == typeA && len(x.data) == 4) || (x.typ == typeAAAA && len(x.data) == 16) {
+		return netip.AddrFromSlice(x.data)
+	}
+	return netip.Addr{}, false
+}
+
+// serverAddrs lists the addresses of a zone's name servers, best first.
+func (r *resolver) serverAddrs(rc *reqCtx, zone name, depth int) []netip.Addr {
+	if zone == root {
+		return r.order(r.roots)
+	}
+	e, ok := r.deleg.get(zone, typeNS)
+	if !ok {
+		return nil
+	}
+	types := []uint16{typeA}
+	if r.use6 {
+		types = append(types, typeAAAA)
+	}
+	var out []netip.Addr
+	add := func(rrs []rr) {
+		for _, x := range rrs {
+			if a, ok := addrOf(x); ok && r.usable(a) {
+				out = append(out, a)
+			}
+		}
+	}
+	var missing []name
+	for _, ns := range e.rrs {
+		before := len(out)
+		for _, t := range types {
+			if g, ok := r.glue.get(ns.target, t); ok {
+				add(g.rrs)
+			} else if g, ok := r.cache.get(ns.target, t); ok && !g.neg {
+				add(g.rrs)
+			}
+		}
+		if len(out) == before {
+			missing = append(missing, ns.target)
+		}
+	}
+	// No glue at all: resolve a few name-server names ourselves. The cap
+	// stops a zone with hundreds of bogus NS names from turning one client
+	// query into a flood (the NXNS attack).
+	for n := 0; len(out) == 0 && n < len(missing) && n < maxNSLookups; n++ {
+		if isSub(missing[n], zone) {
+			continue // would need the very zone we are trying to reach
+		}
+		for _, t := range types {
+			add(r.resolve(rc, missing[n], t, depth+1).rrs)
+		}
+	}
+	return r.order(out)
+}
+
+const (
+	kLame = iota
+	kAnswer
+	kNegative
+	kReferral
+)
+
+func capTTL(rrs []rr, limit uint32) uint32 {
+	ttl := limit
+	for _, x := range rrs {
+		ttl = min(ttl, x.ttl)
+	}
+	for i := range rrs {
+		rrs[i].ttl = ttl
+	}
+	return ttl
+}
+
+// classify decides what an upstream reply means and caches what is safe to
+// keep. zone is the zone whose server we asked: nothing outside it is
+// believed, whatever the reply contains.
+func (r *resolver) classify(m *msg, zone, qname name, qtype uint16) (kind int, rrs []rr, next name, neg *entry, child name) {
+	rc := m.rcode()
+	if rc != rcNoError && rc != rcNXDomain {
+		return kLame, nil, "", nil, ""
+	}
+
+	// 1. Answer, possibly through a CNAME chain that stays inside the zone.
+	cur := qname
+	for hop := 0; hop <= maxCNAME; hop++ {
+		var set []rr
+		var cn *rr
+		for i := range m.an {
+			a := &m.an[i]
+			if a.class != 1 || a.name != cur {
+				continue
+			}
+			if a.typ == qtype {
+				set = append(set, *a)
+			} else if a.typ == typeCNAME && cn == nil {
+				cn = a
+			}
+		}
+		if len(set) > 0 {
+			r.cache.put(cur, qtype, &entry{rrs: set}, capTTL(set, maxTTL))
+			return kAnswer, append(rrs, set...), "", nil, ""
+		}
+		if cn == nil {
+			break
+		}
+		one := []rr{*cn}
+		r.cache.put(cur, typeCNAME, &entry{rrs: one}, capTTL(one, maxTTL))
+		rrs = append(rrs, one[0])
+		if cur = cn.target; !isSub(cur, zone) {
+			break
+		}
+	}
+	if len(rrs) > 0 {
+		return kAnswer, rrs, cur, nil, ""
+	}
+
+	// 2. Negative answers. The SOA must belong to the zone we asked.
+	var soa []rr
+	for _, x := range m.ns {
+		if x.typ == typeSOA && x.class == 1 && len(x.data) >= 22 && isSub(qname, x.name) && isSub(x.name, zone) {
+			soa = []rr{x}
+			break
+		}
+	}
+	negTTL := uint32(30)
+	if soa != nil {
+		negTTL = min(soa[0].ttl, binary.BigEndian.Uint32(soa[0].data[len(soa[0].data)-4:]), maxNegTTL)
+		soa[0].ttl = negTTL
+	}
+	if rc == rcNXDomain {
+		neg = &entry{rrs: soa, neg: true, rcode: rcNXDomain}
+		r.cache.put(qname, 0, neg, negTTL)
+		return kNegative, nil, "", neg, ""
+	}
+
+	// 3. Referral to a child zone: strictly below the zone we asked and on
+	// the way to the name we want. Anything else in the authority section
+	// (sideways or upward "referrals") marks the server as lame.
+	if soa == nil {
+		var nsset []rr
+		for _, x := range m.ns {
+			if x.typ != typeNS || x.class != 1 {
+				continue
+			}
+			if !isSub(x.name, zone) {
+				return kLame, nil, "", nil, ""
+			}
+			if x.name != zone && isSub(qname, x.name) && (child == "" || x.name == child) {
+				child = x.name
+				nsset = append(nsset, x)
+			}
+		}
+		if child != "" {
+			r.deleg.put(child, typeNS, &entry{rrs: nsset}, max(capTTL(nsset, maxTTL), minInfraTTL))
+			// Glue: only for the name servers just named, and only if the
+			// zone we asked is entitled to speak for those names.
+			glue := map[ckey][]rr{}
+			for _, x := range m.ar {
+				if _, ok := addrOf(x); !ok || x.class != 1 || !isSub(x.name, zone) {
+					continue
+				}
+				for _, ns := range nsset {
+					if ns.target == x.name {
+						k := ckey{x.name, x.typ}
+						glue[k] = append(glue[k], x)
+						break
+					}
+				}
+			}
+			for k, set := range glue {
+				r.glue.put(k.n, k.t, &entry{rrs: set}, max(capTTL(set, maxTTL), minInfraTTL))
+			}
+			return kReferral, nil, "", nil, child
+		}
+	}
+
+	// 4. The name exists but has no data of this type.
+	neg = &entry{rrs: soa, neg: true, rcode: rcNoError}
+	r.cache.put(qname, qtype, neg, negTTL)
+	return kNegative, nil, "", neg, ""
+}
+
+// iterate walks down from the closest known zone cut until some server
+// answers for qname. next is set when the answer ended in a CNAME that still
+// has to be followed.
+func (r *resolver) iterate(rc *reqCtx, qname name, qtype uint16, depth int) (rrs []rr, next name, neg *entry, ok bool) {
+	start := qname
+	if qtype == typeDS && qname != root {
+		start = qname.parent() // DS records live in the parent zone
+	}
+	zone := r.closestCut(start)
+steps:
+	for step := 0; step < maxReferrals; step++ {
+		addrs := r.serverAddrs(rc, zone, depth)
+		for i, a := range addrs {
+			if i >= maxTries {
+				break
+			}
+			m, err := r.exchange(rc, a, qname, qtype)
+			if errors.Is(err, errGiveUp) {
+				return nil, "", nil, false
+			}
+			if err != nil {
+				continue
+			}
+			kind, got, nx, ng, child := r.classify(m, zone, qname, qtype)
+			switch kind {
+			case kAnswer:
+				return got, nx, nil, true
+			case kNegative:
+				return nil, "", ng, true
+			case kReferral:
+				zone = child
+				continue steps
+			}
+			r.record(a, 0, false) // lame
+		}
+		// Nobody useful at this cut: forget it so the next query re-learns it.
+		if zone != root {
+			r.deleg.del(zone, typeNS)
+		}
+		return nil, "", nil, false
+	}
+	return nil, "", nil, false
+}
+
+// resolve answers one question from the cache or by iterating.
+func (r *resolver) resolve(rc *reqCtx, qname name, qtype uint16, depth int) (res result) {
+	if depth > maxDepth {
+		res.rcode = rcServFail
+		return
+	}
+	for hop := 0; hop <= maxCNAME; hop++ {
+		if e, ok := r.cache.get(qname, 0); ok { // cached NXDOMAIN
+			res.rcode, res.soa = rcNXDomain, e.rrs
+			return
+		}
+		if e, ok := r.cache.get(qname, qtype); ok {
+			if e.neg {
+				res.rcode, res.soa = e.rcode, e.rrs
+			} else {
+				res.rrs = append(res.rrs, e.rrs...)
+			}
+			return
+		}
+		if qtype != typeCNAME {
+			if e, ok := r.cache.get(qname, typeCNAME); ok && !e.neg && len(e.rrs) > 0 {
+				res.rrs = append(res.rrs, e.rrs[0])
+				qname = e.rrs[0].target
+				continue
+			}
+		}
+		rrs, next, neg, ok := r.iterate(rc, qname, qtype, depth)
+		if !ok {
+			res.rrs, res.rcode = nil, rcServFail
+			return
+		}
+		res.rrs = append(res.rrs, rrs...)
+		if neg != nil {
+			res.rcode, res.soa = neg.rcode, neg.rrs
+			return
+		}
+		if next == "" {
+			return
+		}
+		qname = next
+	}
+	res.rrs, res.rcode = nil, rcServFail
+	return
+}
+
+// lookup is resolve for client queries: identical questions in flight share
+// one resolution, and failures are remembered briefly.
+func (r *resolver) lookup(qname name, qtype uint16) result {
+	k := ckey{qname, qtype}
+	r.flightMu.Lock()
+	if c, ok := r.flight[k]; ok {
+		r.flightMu.Unlock()
+		<-c.done
+		return c.res
+	}
+	c := &call{done: make(chan struct{})}
+	r.flight[k] = c
+	r.flightMu.Unlock()
+
+	before := r.nUpstream.Load()
+	rc := &reqCtx{deadline: time.Now().Add(clientTimeout), budget: queryBudget}
+	c.res = r.resolve(rc, qname, qtype, 0)
+	if c.res.rcode == rcServFail {
+		r.nFail.Add(1)
+		r.cache.put(qname, qtype, &entry{neg: true, rcode: rcServFail}, failTTL)
+	} else if r.nUpstream.Load() == before {
+		r.nHits.Add(1)
+	}
+	r.flightMu.Lock()
+	delete(r.flight, k)
+	r.flightMu.Unlock()
+	close(c.done)
+	return c.res
+}
+
+// ---------------------------------------------------------------- front end
+
+// Names that must never be sent to the public DNS (RFC 6303, 6761, 7686).
+var localNX = func() (out []name) {
+	for _, s := range []string{"invalid", "onion", "10.in-addr.arpa", "168.192.in-addr.arpa",
+		"254.169.in-addr.arpa", "127.in-addr.arpa", "0.in-addr.arpa", "d.f.ip6.arpa",
+		"8.e.f.ip6.arpa", "9.e.f.ip6.arpa", "a.e.f.ip6.arpa", "b.e.f.ip6.arpa"} {
+		out = append(out, mustName(s))
+	}
+	for i := 16; i < 32; i++ {
+		out = append(out, mustName(fmt.Sprintf("%d.172.in-addr.arpa", i)))
+	}
+	return
+}()
+
+var localhost = mustName("localhost")
+
+func localAnswer(qname name, qtype uint16) (result, bool) {
+	if isSub(qname, localhost) {
+		var res result
+		switch qtype {
+		case typeA:
+			res.rrs = []rr{{name: qname, typ: typeA, ttl: 3600, data: []byte{127, 0, 0, 1}}}
+		case typeAAAA:
+			res.rrs = []rr{{name: qname, typ: typeAAAA, ttl: 3600, data: append(make([]byte, 15), 1)}}
+		}
+		return res, true
+	}
+	for _, z := range localNX {
+		if isSub(qname, z) {
+			return result{rcode: rcNXDomain}, true
+		}
+	}
+	return result{}, false
+}
+
+func errReply(req []byte, rcode int) []byte {
+	out := make([]byte, 12)
+	copy(out, req[:2])
+	flags := binary.BigEndian.Uint16(req[2:])
+	binary.BigEndian.PutUint16(out[2:], 0x8080|flags&0x7900|uint16(rcode))
+	return out
+}
+
+// handle turns one client request into one response. nil means drop.
+func (r *resolver) handle(req []byte, udp bool) (resp []byte) {
+	if len(req) < 12 {
+		return nil
+	}
+	flags := binary.BigEndian.Uint16(req[2:])
+	if flags&0x8000 != 0 {
+		return nil
+	}
+	defer func() {
+		if e := recover(); e != nil {
+			log.Printf("panic handling query: %v", e)
+			resp = errReply(req, rcServFail)
+		}
+	}()
+	if flags>>11&0xF != 0 {
+		return errReply(req, rcNotImp)
+	}
+	m, err := parseMsg(req)
+	if err != nil || len(m.qraw) != len(m.qname) { // compressed question names are not allowed
+		return errReply(req, rcFormErr)
+	}
+	r.nQueries.Add(1)
+	limit := 512
+	if m.edns {
+		limit = min(max(m.ednsSize, 512), maxUDPPayload)
+	}
+	if !udp {
+		limit = 65535
+	}
+
+	var res result
+	local := false
+	switch {
+	case m.edns && m.ednsVer != 0:
+		res.rcode = rcBadVers
+	case m.qclass != 1 || flags&0x0100 == 0 || m.qtype == 0 || m.qtype == typeOPT || (m.qtype >= 249 && m.qtype <= 254):
+		res.rcode = rcRefused // not class IN, recursion not requested, or a meta type
+	case m.qtype == typeANY:
+		res.rrs = []rr{{name: m.qname, typ: typeHINFO, ttl: 3600, data: []byte("\x07RFC8482\x00")}}
+	default:
+		if res, local = localAnswer(m.qname, m.qtype); !local {
+			res = r.lookup(m.qname, m.qtype)
+		}
+	}
+
+	build := func(an, ns []rr, tc bool) []byte {
+		p := packer{buf: make([]byte, 12, 512), comp: make(map[name]int, 8)}
+		copy(p.buf, req[:2])
+		p.buf = append(p.buf, req[12:12+len(m.qraw)+4]...)
+		for n, off := m.qname, 12; len(n) > 1; n = n.parent() {
+			p.comp[n] = off
+			off += 1 + int(n[0])
+		}
+		for _, x := range an {
+			p.rr(x)
+		}
+		for _, x := range ns {
+			p.rr(x)
+		}
+		nar := 0
+		if m.edns {
+			p.buf = append(p.buf, 0, 0, typeOPT, maxUDPPayload>>8, maxUDPPayload&0xFF, byte(res.rcode>>4), 0, 0, 0, 0, 0)
+			nar = 1
+		}
+		f := 0x8080 | flags&0x0100 | uint16(res.rcode&0xF) // QR, RA, RD as asked
+		if tc {
+			f |= 0x0200
+		}
+		binary.BigEndian.PutUint16(p.buf[2:], f)
+		binary.BigEndian.PutUint16(p.buf[4:], 1)
+		binary.BigEndian.PutUint16(p.buf[6:], uint16(len(an)))
+		binary.BigEndian.PutUint16(p.buf[8:], uint16(len(ns)))
+		binary.BigEndian.PutUint16(p.buf[10:], uint16(nar))
+		return p.buf
+	}
+	if resp = build(res.rrs, res.soa, false); len(resp) > limit {
+		resp = build(nil, nil, true)
+	}
+	return resp
+}
+
+// ---------------------------------------------------------------- server
+
+type acl []netip.Prefix
+
+func (a acl) allows(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	for _, p := range a {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+var slots = make(chan struct{}, maxInflight)
+
+func (r *resolver) serveUDP(c *net.UDPConn, allow acl) {
+	for {
+		bp := bufPool.Get().(*[]byte)
+		n, from, err := c.ReadFromUDPAddrPort(*bp)
+		if err != nil {
+			bufPool.Put(bp)
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		// Clients outside the allow list get silence, not REFUSED, so the
+		// resolver cannot be used to bounce packets at a forged source.
+		if from.Port() == 0 || !allow.allows(from.Addr()) {
+			bufPool.Put(bp)
+			continue
+		}
+		select {
+		case slots <- struct{}{}:
+			go func() {
+				if resp := r.handle((*bp)[:n], true); resp != nil {
+					c.WriteToUDPAddrPort(resp, from)
+				}
+				bufPool.Put(bp)
+				<-slots
+			}()
+		default:
+			bufPool.Put(bp) // overloaded: drop, the client will retry
+		}
+	}
+}
+
+var tcpSlots = make(chan struct{}, 512)
+
+func (r *resolver) serveTCP(l net.Listener, allow acl) {
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		ap, _ := netip.ParseAddrPort(c.RemoteAddr().String())
+		if !allow.allows(ap.Addr()) {
+			c.Close()
+			continue
+		}
+		select {
+		case tcpSlots <- struct{}{}:
+			go func() {
+				defer func() { c.Close(); <-tcpSlots }()
+				var lb [2]byte
+				for i := 0; i < 100; i++ {
+					c.SetDeadline(time.Now().Add(clientTimeout + 2*time.Second))
+					if _, err := io.ReadFull(c, lb[:]); err != nil {
+						return
+					}
+					req := make([]byte, binary.BigEndian.Uint16(lb[:]))
+					if _, err := io.ReadFull(c, req); err != nil {
+						return
+					}
+					resp := r.handle(req, false)
+					if resp == nil {
+						return
+					}
+					out := binary.BigEndian.AppendUint16(make([]byte, 0, len(resp)+2), uint16(len(resp)))
+					if _, err := c.Write(append(out, resp...)); err != nil {
+						return
+					}
+				}
+			}()
+		default:
+			c.Close()
+		}
+	}
+}
+
+// expand turns a wildcard listen address into one address per local IP, so
+// UDP replies always leave from the address the query was sent to.
+func expand(addr string) (addrs []string, wildcard bool, err error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, false, err
+	}
+	want4, want6 := true, true
+	if host != "" {
+		ip, e := netip.ParseAddr(host)
+		if e != nil || !ip.IsUnspecified() {
+			return []string{addr}, false, nil
+		}
+		want4, want6 = ip.Is4(), ip.Is6()
+	}
+	ifaddrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil, true, err
+	}
+	for _, a := range ifaddrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(n.IP)
+		if !ok || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		ip = ip.Unmap()
+		if (ip.Is4() && want4) || (ip.Is6() && want6) {
+			addrs = append(addrs, net.JoinHostPort(ip.String(), port))
+		}
+	}
+	return addrs, true, nil
+}
+
+// Root server addresses, a to m.
+var rootHints = strings.Fields(`
+198.41.0.4     2001:503:ba3e::2:30
+170.247.170.2  2801:1b8:10::b
+192.33.4.12    2001:500:2::c
+199.7.91.13    2001:500:2d::d
+192.203.230.10 2001:500:a8::e
+192.5.5.241    2001:500:2f::f
+192.112.36.4   2001:500:12::d0d
+198.97.190.53  2001:500:1::53
+192.36.148.17  2001:7fe::53
+192.58.128.30  2001:503:c27::2:30
+193.0.14.129   2001:7fd::1
+199.7.83.42    2001:500:9f::42
+202.12.27.33   2001:dc3::35`)
+
+// By default only this machine and private networks may use the resolver.
+var defaultAllow = []string{"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12",
+	"192.168.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"}
+
+type listFlag []string
+
+func (l *listFlag) String() string     { return strings.Join(*l, ",") }
+func (l *listFlag) Set(s string) error { *l = append(*l, s); return nil }
+
+func main() {
+	var listen, allowed, roots listFlag
+	flag.Var(&listen, "listen", "address to listen on, UDP and TCP; repeatable (default 127.0.0.1:53 and [::1]:53)")
+	flag.Var(&allowed, "allow", "client network allowed to query, as a CIDR; repeatable (default: loopback and private ranges)")
+	flag.Var(&roots, "root", "root server address to use instead of the built-in list; repeatable (for labs and testing)")
+	size := flag.Int("cache", 200000, "maximum number of cached record sets")
+	only4 := flag.Bool("4", false, "query upstream servers over IPv4 only")
+	port := flag.Uint("port", 53, "upstream server port (for labs and testing)")
+	flag.Parse()
+	log.SetFlags(0)
+
+	r := &resolver{cache: newCache(*size), deleg: newCache(*size / 4), glue: newCache(*size / 4),
+		stat: map[netip.Addr]*srvStat{}, flight: map[ckey]*call{}, port: uint16(*port), lab: len(roots) > 0}
+	if !*only4 {
+		// Connecting a UDP socket sends nothing; it only checks for a route.
+		if c, err := net.Dial("udp6", "[2001:500:2f::f]:53"); err == nil {
+			c.Close()
+			r.use6 = true
+		}
+	}
+	hints := rootHints
+	if r.lab {
+		hints = roots
+	}
+	for _, h := range hints {
+		a, err := netip.ParseAddr(h)
+		if err != nil {
+			log.Fatalf("bad root address %q", h)
+		}
+		if a.Is4() || r.use6 {
+			r.roots = append(r.roots, a)
+		}
+	}
+	if len(r.roots) == 0 {
+		log.Fatal("no usable root servers")
+	}
+
+	if len(allowed) == 0 {
+		allowed = defaultAllow
+	}
+	var allow acl
+	for _, s := range allowed {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			if a, e := netip.ParseAddr(s); e == nil {
+				p, err = netip.PrefixFrom(a, a.BitLen()), nil
+			}
+		}
+		if err != nil {
+			log.Fatalf("bad -allow network %q", s)
+		}
+		allow = append(allow, p.Masked())
+	}
+
+	defaults := len(listen) == 0
+	if defaults {
+		listen = listFlag{"127.0.0.1:53", "[::1]:53"}
+	}
+	bound := 0
+	for _, spec := range listen {
+		addrs, wildcard, err := expand(spec)
+		if err != nil {
+			log.Fatalf("listen %s: %v", spec, err)
+		}
+		optional := wildcard || (defaults && spec == "[::1]:53") // hosts without IPv6
+		for _, a := range addrs {
+			pc, err := net.ListenPacket("udp", a)
+			var l net.Listener
+			if err == nil {
+				if l, err = net.Listen("tcp", a); err != nil {
+					pc.Close()
+				}
+			}
+			if err != nil {
+				if optional {
+					log.Printf("skipping %s: %v", a, err)
+					continue
+				}
+				log.Fatalf("listen %s: %v", a, err)
+			}
+			go r.serveUDP(pc.(*net.UDPConn), allow)
+			go r.serveTCP(l, allow)
+			log.Printf("listening on %s (udp+tcp)", a)
+			bound++
+		}
+	}
+	if bound == 0 {
+		log.Fatal("could not listen on any address")
+	}
+	log.Printf("resolving from %d root addresses, IPv6 upstream: %v, %d client networks allowed", len(r.roots), r.use6, len(allow))
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGUSR1, syscall.SIGINT, syscall.SIGTERM)
+	for s := range sig {
+		if s != syscall.SIGUSR1 {
+			log.Printf("%v, exiting", s)
+			return
+		}
+		r.cache.mu.RLock()
+		n := len(r.cache.m)
+		r.cache.mu.RUnlock()
+		log.Printf("queries %d, answered from cache %d, upstream queries %d, failures %d, cached sets %d",
+			r.nQueries.Load(), r.nHits.Load(), r.nUpstream.Load(), r.nFail.Load(), n)
+	}
+}

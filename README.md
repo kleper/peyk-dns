@@ -1,0 +1,98 @@
+# Peyk DNS
+
+A small recursive-only DNS resolver for Linux. One static binary (about
+2.5 MB), one source file, no dependencies outside the Go standard library.
+It starts at the root servers and follows the delegations itself, caches
+what it learns, and answers only the clients you allow. It holds no zones
+of its own and forwards to nobody.
+
+A peyk was one of the Ottoman sultan's foot-runners: sent out with a
+question, he ran the route and came back with the answer. Its sibling,
+[Ferman DNS](https://github.com/mhmtkcn/ferman-dns), is the authoritative
+server that issues the answers.
+
+## What it does
+
+- Full iterative resolution from built-in root hints, over IPv4 and IPv6
+- Follows CNAMEs across zones, resolves name servers that come without glue,
+  falls back to TCP when a reply is truncated
+- Positive and negative caching (NXDOMAIN and NODATA) with TTL countdown
+- Picks the fastest name server it knows and backs off from dead or lame ones
+- UDP and TCP for clients, EDNS0, client letter case preserved
+- Answers `localhost` itself and never sends private reverse zones,
+  `.onion` or `.invalid` to the internet
+- `SIGUSR1` prints query, cache and failure counters to the log
+
+## Security
+
+- **Closed by default.** It listens on loopback only and answers only
+  loopback and private address ranges. Other clients get no reply at all,
+  so it cannot be used for reflection attacks.
+- **Hard to forge answers to.** Every upstream query uses a random source
+  port, a random ID and random letter case in the name (0x20), and the reply
+  must match all three and come from the address that was asked.
+- **Strict about what it believes.** A server is trusted only for names
+  inside the zone it was asked about. Records for anything else in a reply
+  are discarded. Glue addresses are used to reach name servers and are never
+  handed to clients.
+- **Bounded work.** Each client query has a time limit and a cap on upstream
+  queries, CNAME hops, referrals and name-server lookups, so a hostile zone
+  cannot turn one question into a flood.
+- **No reach into your own network.** Name servers that claim loopback or
+  link-local addresses are ignored.
+
+## What it does not do
+
+- **DNSSEC validation.** Answers are not cryptographically verified and the
+  AD flag is never set. An attacker who can see or intercept traffic between
+  the resolver and the authoritative servers can still forge answers.
+- DNS over TLS, HTTPS or QUIC
+- Forwarding, local zones, blocklists, split DNS
+- QNAME minimisation
+- Per-client rate limiting
+
+If you need those, use Unbound or Knot Resolver.
+
+## Build
+
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o peyk .
+
+Needs Go 1.22 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
+
+## Install
+
+    install -m 755 peyk /usr/local/bin/
+    cp peyk.service /etc/systemd/system/
+    systemctl enable --now peyk
+    dig @127.0.0.1 example.com
+
+To serve a network, edit the `ExecStart` line in the unit:
+
+    ExecStart=/usr/local/bin/peyk -listen 10.0.0.53:53 -allow 10.0.0.0/8
+
+## Flags
+
+    -listen ADDR   address to listen on, repeatable (default 127.0.0.1:53 and [::1]:53)
+    -allow CIDR    client network allowed to query, repeatable
+                   (default: loopback and private ranges)
+    -cache N       maximum cached record sets (default 200000)
+    -4             query upstream servers over IPv4 only
+    -root ADDR     use these root servers instead of the built-in list (labs)
+    -port N        upstream port (labs)
+
+Giving `-allow` replaces the default list. Do not allow `0.0.0.0/0` on a
+public address: that makes an open resolver.
+
+## Test
+
+`tests/lab.sh` builds a private DNS tree on loopback out of Ferman DNS
+instances (a root, `com`, `net` and leaf zones) plus two hostile servers,
+one that stuffs replies with out-of-zone records and one that answers with
+the wrong letter case. `tests/smoke.py` then runs the functional, poisoning
+and fuzz checks against Peyk. Both need `dnspython`.
+
+    tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py
+
+## License
+
+BSD 3-Clause. See LICENSE.
