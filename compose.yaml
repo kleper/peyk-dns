@@ -1,0 +1,29 @@
+services:
+  peyk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: peyk-dns:latest
+    container_name: peyk-dns
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${PEYK_DNS_BIND:-127.0.0.1}:${PEYK_DNS_PORT:-5354}:5353/udp"
+      - "${PEYK_DNS_BIND:-127.0.0.1}:${PEYK_DNS_PORT:-5354}:5353/tcp"
+      # Descomenta para exponer DoT (853) y DoH (443) si habilitas TLS en docker/peyk.conf:
+      # - "${PEYK_DNS_BIND:-127.0.0.1}:853:8853/tcp"
+      # - "${PEYK_DNS_BIND:-127.0.0.1}:443:8443/tcp"
+    volumes:
+      - ./docker/peyk.conf:/etc/peyk/peyk.conf:ro
+      # Descomenta para montar certificados TLS para DoT/DoH:
+      # - ./docker/tls:/etc/peyk/tls:ro
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/peyk", "-healthcheck", "127.0.0.1:5353"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 5s

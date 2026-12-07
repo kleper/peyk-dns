@@ -1,0 +1,5 @@
+target/
+.git/
+graphify-out/
+dist/
+*.log

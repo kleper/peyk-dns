@@ -1,7 +1,6 @@
 # Peyk DNS
 
-A small recursive-only DNS resolver for Linux. One static binary (about
-2.5 MB), no dependencies outside the Go standard library.
+A small recursive-only DNS resolver for Linux, written in Rust (Edition 2024).
 It starts at the root servers and follows the delegations itself, caches
 what it learns, and answers only the clients you allow. It holds no zones
 of its own and forwards to nobody.
@@ -93,9 +92,16 @@ If you need those, use Unbound or Knot Resolver.
 
 ## Build
 
-    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o peyk .
+    cargo build --release
 
-Needs Go 1.25 or newer. Cross-compile for ARM servers with `GOARCH=arm64`.
+Needs Rust 1.85 or newer (Edition 2024) and `cmake` (for `aws-lc-rs`). The compiled binary is at `target/release/peyk`.
+
+## Run with Docker
+
+See [DOCKER.md](DOCKER.md) for the full Docker and Docker Compose quick-start guide:
+
+    docker compose up -d --build
+    dig @127.0.0.1 -p 5354 example.com
 
 ## Install
 
@@ -121,7 +127,7 @@ as described below to serve a network.
 
 ### From source
 
-    install -m 755 peyk /usr/local/bin/
+    install -m 755 target/release/peyk /usr/local/bin/peyk
     install -D -m 644 peyk.conf /etc/peyk/peyk.conf
     cp peyk.service /etc/systemd/system/
     systemctl enable --now peyk
@@ -252,6 +258,7 @@ GitHub Actions run that built it:
     -nta ZONE      don't validate this zone (negative trust anchor; repeatable)
     -trust-anchor FILE   DS records to trust instead of the built-in root keys
     -config FILE   file of flags, one per line; reread on SIGHUP
+    -healthcheck ADDR   send a localhost DNS probe to ADDR and exit 0 if healthy
     -version       print the version and exit
 
 Giving `-allow` replaces the default list. Do not allow `0.0.0.0/0` on a
@@ -278,11 +285,12 @@ same answers independently.
 
     tests/dnssec-lab.sh ./peyk /tmp/peyk-dnssec && python3 tests/dnssec.py /tmp/peyk-dnssec
 
-`go test` checks signatures against the RFC 6605 and RFC 8080 examples and
+`cargo test` checks signatures against the RFC 6605 and RFC 8080 examples and
 RSA vectors, NSEC3 hashes against RFC 5155, DNS cookies against RFC 9018,
-and fuzzes the DNSSEC record parsers.
+TLS 1.3 post-quantum DoT/DoH (`X25519MLKEM768`), iterative resolution,
+serve-stale, bailiwick protection, and DNSSEC record parser robustness.
 
-    tests/lab.sh /path/to/ferman ./peyk /tmp/peyk-lab && python3 tests/smoke.py /tmp/peyk-lab
+    tests/lab.sh /path/to/ferman ./target/release/peyk /tmp/peyk-lab && python3 tests/smoke.py /tmp/peyk-lab
 
 ## License
 
