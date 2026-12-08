@@ -94,7 +94,7 @@ If you need those, use Unbound or Knot Resolver.
 
     cargo build --release
 
-Needs Rust 1.85 or newer (Edition 2024) and `cmake` (for `aws-lc-rs`). The compiled binary is at `target/release/peyk`.
+Needs Rust 1.99 or newer (tested with Rust 1.100.1, Edition 2024) and `cmake` (for `aws-lc-rs`). The compiled binary is at `target/release/peyk`.
 
 ## Run with Docker
 

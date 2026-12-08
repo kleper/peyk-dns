@@ -127,11 +127,11 @@ async fn main() -> ExitCode {
     };
 
     let tls = Arc::new(TlsState::new());
-    if !st.dot.is_empty() || !st.doh.is_empty() {
-        if let Err(e) = tls.load_certificate(&st.tls_cert, &st.tls_key) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
+    if (!st.dot.is_empty() || !st.doh.is_empty())
+        && let Err(e) = tls.load_certificate(&st.tls_cert, &st.tls_key)
+    {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
     }
 
     let r = Resolver::new(

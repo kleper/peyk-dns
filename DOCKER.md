@@ -16,7 +16,7 @@ Desde la raíz del repositorio:
 docker compose up -d --build
 ```
 
-La imagen usa `lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm` para cachear dependencias de Rust sin recompilarlas cuando solo cambia tu código, y ejecuta sobre `gcr.io/distroless/cc-debian12:nonroot` (~25–30 MB, sin shell ni herramientas innecesarias).
+La imagen compila con **Rust 1.100.1** (Edition 2024) usando `lukemathwalker/cargo-chef:latest-rust-1-slim-bookworm` para cachear dependencias de Rust sin recompilarlas cuando solo cambia tu código, y ejecuta sobre `gcr.io/distroless/cc-debian12:nonroot` (~29 MB, sin shell ni herramientas innecesarias).
 
 Por defecto:
 - Escucha en `127.0.0.1:5354` (UDP y TCP) para no chocar con `systemd-resolved` (53) ni con mDNS (5353).
